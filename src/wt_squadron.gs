@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const SQUADRON_VERSION = '4.12.1';
+const SQUADRON_VERSION = '4.12.2';
 
 const SQB = {
   SHEET:        '⚔️SqB',
@@ -658,14 +658,16 @@ function sqbCollect_(batch, item, nick, uid, roster) {
     if (known < SQB.MIN_OURS) return 'foreign';
   }
 
-  // Запись без профиля (userId -1) и не из ростера — кандидат в фантомы:
-  // 26.09 в нашей команде оказалось девять, девятый — без id, в полку
-  // его не было. Но так же выглядит и новичок, вступивший после последнего
+  // Запись без профиля (sqbNoProfile_) и не из ростера — кандидат в фантомы:
+  // 26.09 в нашей команде оказалось девять, девятый — с id -6, в полку его
+  // не было. Но так же выглядит и новичок, вступивший после последнего
   // снимка, поэтому кандидата не выбрасываем, а прячем до следующего снимка
-  // (sqbResolvePending_). -1 с ником из ростера — наш со скрытым id.
-  const pending = [], shown = [];
+  // (sqbResolvePending_). Без профиля, но с ником из ростера — наш.
+  const pending = [], pendingIds = [], shown = [];
   ours.forEach(function (p) {
-    if (roster && String(p.userId) === '-1' && !roster.nicks[p.name]) { pending.push(p.name); return; }
+    if (roster && sqbNoProfile_(p.userId) && !roster.nicks[p.name]) {
+      pending.push(p.name); pendingIds.push(String(p.userId)); return;
+    }
     // Ник — текущий, по userId из Activity Log: реплей хранит имя на момент
     // боя, и после переименования оно разошлось бы с остальными листами.
     shown.push((roster && roster.nickByUid[String(p.userId)]) || p.name);
@@ -678,10 +680,19 @@ function sqbCollect_(batch, item, nick, uid, roster) {
     map:       String(item.title || '').trim(),
     ours:      shown,
     pending:   pending,
+    pendingIds: pendingIds,
     enemyIds:  (theirs || []).map(function (p) { return String(p.userId); }),
     enemyNames:(theirs || []).map(function (p) { return p.name; }),
   };
   return 'ours';
+}
+
+// Реплей отдаёт у части записей отрицательный userId. Рабочая версия (одно
+// наблюдение, 26.09): -1 — закрытый профиль, прочие < 0 — служебная запись
+// без игрока. Поведение на этой версии не строится: любой не положительный
+// id обрабатывается одинаково, а в журнал идёт само значение.
+function sqbNoProfile_(id) {
+  return !(Number(id) > 0);
 }
 
 // Запись накопленного. Дубли отсекаются по session_id: строка боя пишется
@@ -701,10 +712,13 @@ function sqbFlush_(ss, batch) {
     const tag = 'squadron: бой ' + fmtTs_(b.ended) + ' ' + sid;
     if (b.pending && b.pending.length) {
       pending[sid] = { nicks: b.pending, at: Date.now() };
-      log_(tag + ' — без id и не в ростере: ' + b.pending.join(', ') + ', скрыт до следующего снимка');
+      log_(tag + ' — без профиля и не в ростере: ' + b.pending.map(function (n, k) {
+        return n + ' (id ' + (b.pendingIds || [])[k] + ')';
+      }).join(', ') + ', скрыт до следующего снимка');
     }
-    const noId = b.enemyNames.filter(function (n, k) { return b.enemyIds[k] === '-1'; });
-    if (noId.length) log_(tag + ' — у соперника без id: ' + noId.join(', ') + ' — в опознании не участвует');
+    const noId = [];
+    b.enemyNames.forEach(function (n, k) { if (sqbNoProfile_(b.enemyIds[k])) noId.push(n + ' (id ' + b.enemyIds[k] + ')'); });
+    if (noId.length) log_(tag + ' — у соперника без профиля: ' + noId.join(', ') + ' — в опознании не участвует');
     rows.push([
       b.session,
       fmtTs_(b.ended),
@@ -1131,12 +1145,12 @@ function sqbIdentify_(ss, deadline, mode) {
   data.forEach(function (r, i) {
     if (String(r[col('season')]) !== season || String(r[col('enemy_clan')])) return;
     const all = String(r[col('enemy_names')] || '').split('|').filter(String);
-    // Запись без профиля (userId -1) ни в чьём ростере не найдётся и пробу
+    // Запись без профиля (sqbNoProfile_) ни в чьём ростере не найдётся и пробу
     // не выдержит, а порог по размеру команды подняла бы: девять вместо
     // восьми — шесть совпадений вместо пяти. Ники и id выровнены по месту.
     const ids = String(r[col('enemy_ids')] || '').split(',');
     const names = ids.length === all.length
-      ? all.filter(function (n, k) { return ids[k].trim() !== '-1'; }) : all;
+      ? all.filter(function (n, k) { return !sqbNoProfile_(ids[k].trim()); }) : all;
     if (!names.length) return;
     const ended = parseSnapTs_(r[col('ended_utc')]);
     if (!ended) return;
@@ -2631,7 +2645,7 @@ function sqbRepairRenamedNicks_(apply) {
 }
 
 /**
- * Полковые: записи без профиля (userId -1) в старых боях ⚔️SqB — только журнал.
+ * Полковые: записи без профиля (userId не > 0) в старых боях ⚔️SqB — только журнал.
  * Ничего не пишет; Replay читается бесплатно, по куки.
  */
 // Наши id в хронике не хранятся, поэтому подозрительный ник — тот, кого нет
@@ -2675,12 +2689,14 @@ function diagSqbPhantoms() {
                 s === season ? 'сезон текущий' : 'сезон ' + s + ' — ' + archNote(nick)].join(' · '));
   };
 
-  Logger.log('1. Соперники с userId -1');
+  Logger.log('1. Соперники без профиля (userId не > 0)');
   let enemy = 0;
   data.forEach(function (r) {
     const ids = String(r[col('enemy_ids')] || '').split(',');
     const names = String(r[col('enemy_names')] || '').split('|');
-    ids.forEach(function (id, k) { if (id.trim() === '-1') { enemy++; line(r, 'соперник', names[k] || '?', '-1'); } });
+    ids.forEach(function (id, k) {
+      if (id.trim() && sqbNoProfile_(id.trim())) { enemy++; line(r, 'соперник', names[k] || '?', id.trim()); }
+    });
   });
   if (!enemy) Logger.log('   нет');
 

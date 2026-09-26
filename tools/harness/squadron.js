@@ -42,15 +42,17 @@ run(`T.snapshot(${JSON.stringify(MEMBERS)}, new Date(Date.now() - 2 * 3600000));
      ensureActivityLogRows_(T.ss, ${JSON.stringify(MEMBERS)});`);
 
 // S1: восемь наших + Phantom без профиля; у соперника Ghost без профиля.
-// S2: шестеро наших, A7 со скрытым id (ник в ростере), новичок Newbie без профиля.
+// S2: шестеро наших, A7 со скрытым id (ник в ростере), новичок Newbie без
+// профиля; у соперника Sys с id -6.
 run(`(function () {
   const ended = Math.floor((Date.now() - 3600000) / 1000);
-  const ours1 = ${JSON.stringify(MEMBERS)}.map(function (n, i) { return T.pl(n, String(100 + i)); }).concat([T.pl('Phantom', '-1')]);
+  const ours1 = ${JSON.stringify(MEMBERS)}.map(function (n, i) { return T.pl(n, String(100 + i)); }).concat([T.pl('Phantom', '-6')]);
   const enemy = ['E1','E2','E3','E4','E5','E6','E7','E8'].map(function (n, i) { return T.pl(n, String(200 + i)); });
   enemy.splice(3, 0, T.pl('Ghost', '-1'));
   const ours2 = ['A1','A2','A3','A4','A5','A6'].map(function (n, i) { return T.pl(n, String(100 + i)); })
     .concat([T.pl('A7', '-1'), T.pl('Newbie', '-1')]);
-  const enemy2 = ['F1','F2','F3','F4','F5','F6','F7','F8'].map(function (n, i) { return T.pl(n, String(300 + i)); });
+  const enemy2 = ['F1','F2','F3','F4','F5','F6','F7','F8'].map(function (n, i) { return T.pl(n, String(300 + i)); })
+    .concat([T.pl('Sys', '-6')]);
   const it = function (sid, a, b, dt) {
     return { sessionIdHex: sid, clanBattle: true, isCompleted: true, startTime: ended - 600 + dt, endTime: ended + dt,
              title: '[Domination] Test', players: { '1': a, '2': b } };
@@ -72,7 +74,7 @@ const prop = JSON.parse(p.gas.state.props.get('SQB_PENDING_OURS') || '{}');
 check(prop.s1 && prop.s1.nicks[0] === 'Phantom' && prop.s2 && prop.s2.nicks[0] === 'Newbie', 'кандидаты в SQB_PENDING_OURS');
 check(s1.enemy_names.split('|').length === 9 && s1.enemy_ids.split(',')[3] === '-1', 'S1: Ghost остаётся в строке боя');
 const logs = p.gas.state.logs.join('\n');
-check(/без id и не в ростере: Phantom/.test(logs) && /у соперника без id: Ghost/.test(logs), 'строки в журнале');
+check(/без профиля и не в ростере: Phantom \(id -6\)/.test(logs) && /у соперника без профиля: Ghost \(id -1\)/.test(logs), 'строки в журнале');
 
 console.log('\n== опознание соперника');
 run(`(function () {
@@ -87,7 +89,11 @@ run(`(function () {
 })()`);
 const t1 = run(`T.teams.filter(function (t) { return t.all.indexOf('Ghost') >= 0; })[0]`);
 check(t1 && t1.names.length === 8 && !t1.names.includes('Ghost'), 'Ghost не в пуле проб и порога (n = 8)');
+const t2 = run(`T.teams.filter(function (t) { return t.all.indexOf('Sys') >= 0; })[0]`);
+check(t2 && t2.names.length === 8 && !t2.names.includes('Sys'), 'Sys (id -6) не в пуле проб и порога');
 check(run(`sqbThreshold_(8)`) === 5, 'порог для восьми — 5');
+check(run(`['-1','-6','0','',undefined,'abc'].every(sqbNoProfile_) && !sqbNoProfile_('26513961') && !sqbNoProfile_(100)`),
+  'sqbNoProfile_: не положительное — без профиля');
 const s1b = run(`T.row('s1')`);
 const er = String(s1b.enemy_ratings).split(',');
 check(er.length === 9 && er[3] === '4', 'enemy_ratings выровнены с enemy_names (9, Ghost на 4-м месте)');
@@ -111,7 +117,8 @@ let diagErr = '';
 try { p.call('diagSqbPhantoms'); } catch (e) { diagErr = e.message; }
 check(!diagErr, 'diagSqbPhantoms без ошибок ' + diagErr);
 check(JSON.stringify(run(`sqbBattlesSheet_(T.ss).getDataRange().getValues()`)) === before, 'лист не изменён');
-check(/Ghost · id -1/.test(p.gas.state.logs.join('\n')), 'соперник Ghost найден');
+const dlog = p.gas.state.logs.join('\n');
+check(/Ghost · id -1/.test(dlog) && /Sys · id -6/.test(dlog), 'соперники Ghost (-1) и Sys (-6) найдены');
 
 const bad = p.gas.state.logs.filter(l => /is not defined|ReferenceError|TypeError/.test(l));
 check(!bad.length, 'журнал без ошибок ' + bad.join(' | '));
