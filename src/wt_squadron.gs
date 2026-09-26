@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const SQUADRON_VERSION = '4.12.0';
+const SQUADRON_VERSION = '4.12.1';
 
 const SQB = {
   SHEET:        '⚔️SqB',
@@ -31,6 +31,7 @@ const SQB = {
   PROP_OFFSET:  'SQB_SCAN_OFFSET',
   PROP_FORCED:  'SQB_FORCED_LAST',
   PROP_BR_TRY:  'SQB_BR_LAST_TRY',
+  PROP_PENDING: 'SQB_PENDING_OURS',   // {sid: {nicks, at}} — кандидаты в фантомы до снимка
 
   MIN_OURS: 4,   // сколько своих в команде, чтобы считать бой нашим
 
@@ -56,7 +57,8 @@ const SQB = {
   HDR: ['session_id', 'ended_utc', 'cycle', 'season', 'map', 'duration_sec',
         'our_players', 'enemy_clan', 'enemy_rating', 'enemy_ids',
         'enemy_names', 'enemy_name', 'enemy_tag_raw', 'enemy_activity',
-        'enemy_match', 'id_method', 'identified_utc', 'enemy_ratings'],
+        'enemy_match', 'id_method', 'identified_utc', 'enemy_ratings',
+        'pending_ours'],
 
   CLANS_HDR: ['name', 'tag_raw', 'tag', 'rating', 'activity', 'members',
               'roster_json', 'fetched_utc', 'last_met_utc', 'ratings_json'],
@@ -656,16 +658,26 @@ function sqbCollect_(batch, item, nick, uid, roster) {
     if (known < SQB.MIN_OURS) return 'foreign';
   }
 
+  // Запись без профиля (userId -1) и не из ростера — кандидат в фантомы:
+  // 26.09 в нашей команде оказалось девять, девятый — без id, в полку
+  // его не было. Но так же выглядит и новичок, вступивший после последнего
+  // снимка, поэтому кандидата не выбрасываем, а прячем до следующего снимка
+  // (sqbResolvePending_). -1 с ником из ростера — наш со скрытым id.
+  const pending = [], shown = [];
+  ours.forEach(function (p) {
+    if (roster && String(p.userId) === '-1' && !roster.nicks[p.name]) { pending.push(p.name); return; }
+    // Ник — текущий, по userId из Activity Log: реплей хранит имя на момент
+    // боя, и после переименования оно разошлось бы с остальными листами.
+    shown.push((roster && roster.nickByUid[String(p.userId)]) || p.name);
+  });
+
   batch.bySession[item.sessionIdHex] = {
     session:   item.sessionIdHex,
     ended:     new Date(item.endTime * 1000),
     duration:  Math.max(0, item.endTime - item.startTime),
     map:       String(item.title || '').trim(),
-    // Ник — текущий, по userId из Activity Log: реплей хранит имя на момент
-    // боя, и после переименования оно разошлось бы с остальными листами.
-    ours:      ours.map(function (p) {
-      return (roster && roster.nickByUid[String(p.userId)]) || p.name;
-    }),
+    ours:      shown,
+    pending:   pending,
     enemyIds:  (theirs || []).map(function (p) { return String(p.userId); }),
     enemyNames:(theirs || []).map(function (p) { return p.name; }),
   };
@@ -682,10 +694,17 @@ function sqbFlush_(ss, batch) {
   sqbSeasonTurnover_(ss);
 
   const known = sqbKnownSessions_(ss);
-  const rows = [];
+  const rows = [], pending = {};
   sessions.forEach(function (sid) {
     if (known[sid]) return;
     const b = batch.bySession[sid];
+    const tag = 'squadron: бой ' + fmtTs_(b.ended) + ' ' + sid;
+    if (b.pending && b.pending.length) {
+      pending[sid] = { nicks: b.pending, at: Date.now() };
+      log_(tag + ' — без id и не в ростере: ' + b.pending.join(', ') + ', скрыт до следующего снимка');
+    }
+    const noId = b.enemyNames.filter(function (n, k) { return b.enemyIds[k] === '-1'; });
+    if (noId.length) log_(tag + ' — у соперника без id: ' + noId.join(', ') + ' — в опознании не участвует');
     rows.push([
       b.session,
       fmtTs_(b.ended),
@@ -699,6 +718,7 @@ function sqbFlush_(ss, batch) {
       b.enemyIds.join(','),
       b.enemyNames.join('|'),   // ники: профиль и ростер работают по нику, не по id
       '', '', '', '', '', '', '',
+      (b.pending || []).join(', '),
     ].map(function (v) { return typeof v === 'string' ? sqbText_(v) : v; }));
   });
   if (!rows.length) return 0;
@@ -707,6 +727,12 @@ function sqbFlush_(ss, batch) {
   // порядок, в котором игроки попались проходу.
   rows.sort(function (a, b) { return String(a[1]) < String(b[1]) ? -1 : 1; });
   sh.getRange(sh.getLastRow() + 1, 1, rows.length, SQB.HDR.length).setValues(rows);
+  if (Object.keys(pending).length) {
+    const props = PropertiesService.getScriptProperties();
+    const all = sqbParseJson_(props.getProperty(SQB.PROP_PENDING));
+    Object.keys(pending).forEach(function (sid) { all[sid] = pending[sid]; });
+    props.setProperty(SQB.PROP_PENDING, JSON.stringify(all));
+  }
   log_('sqbFlush_: записано новых полковых боёв: ' + rows.length +
        ' (всего в выгрузке прохода ' + sessions.length + ')');
   return rows.length;
@@ -1104,7 +1130,13 @@ function sqbIdentify_(ss, deadline, mode) {
   const pending = [], expire = [];
   data.forEach(function (r, i) {
     if (String(r[col('season')]) !== season || String(r[col('enemy_clan')])) return;
-    const names = String(r[col('enemy_names')] || '').split('|').filter(String);
+    const all = String(r[col('enemy_names')] || '').split('|').filter(String);
+    // Запись без профиля (userId -1) ни в чьём ростере не найдётся и пробу
+    // не выдержит, а порог по размеру команды подняла бы: девять вместо
+    // восьми — шесть совпадений вместо пяти. Ники и id выровнены по месту.
+    const ids = String(r[col('enemy_ids')] || '').split(',');
+    const names = ids.length === all.length
+      ? all.filter(function (n, k) { return ids[k].trim() !== '-1'; }) : all;
     if (!names.length) return;
     const ended = parseSnapTs_(r[col('ended_utc')]);
     if (!ended) return;
@@ -1116,7 +1148,7 @@ function sqbIdentify_(ss, deadline, mode) {
     } else if (fresh && !method) {
       return;   // свежие бои — территория тика; двое на одной строке жгли бы пробы дважды
     }
-    pending.push({ i: i, names: names, day: sqbDateKey_(ended), ended: ended });
+    pending.push({ i: i, names: names, all: all, day: sqbDateKey_(ended), ended: ended });
   });
   if (!pending.length && !expire.length) return { done: 0, left: 0, probes: 0, rosters: 0 };
 
@@ -1145,8 +1177,9 @@ function sqbIdentify_(ss, deadline, mode) {
     ctx.dirty = true;
     // Рейтинги той восьмёрки, что играла против нас, — на момент
     // опознания. Хранится список, а не среднее: из списка потом считается
-    // что угодно, из среднего — ничего.
-    const er = t.names.map(function (n) {
+    // что угодно, из среднего — ничего. По полному списку: он выровнен с
+    // enemy_names.
+    const er = t.all.map(function (n) {
       return (c.ratings && c.ratings[n] !== undefined) ? c.ratings[n] : '';
     }).join(',');
     sqbWriteOpp_(sh, t.i, {
@@ -1977,6 +2010,55 @@ function sqbRememberClanRating_(ss) {
   setConfig_(ss, SQB.CLAN_RATING, CLAN_PAGE_META_.rating);
 }
 
+function sqbOnSnapshot_(ss) {
+  sqbRememberClanRating_(ss);
+  sqbResolvePending_(ss);
+}
+
+// Кандидаты в фантомы (sqbCollect_) после первого снимка, сделанного позже
+// их записи: ник появился в ростере — это новичок, возвращаем в бой; нет —
+// запись без игрока, убираем. Уже ушедшие карточки Discord не правим.
+// Зовётся под замком снимка, поэтому без кандидатов выходит сразу.
+function sqbResolvePending_(ss) {
+  const props = PropertiesService.getScriptProperties();
+  const all = sqbParseJson_(props.getProperty(SQB.PROP_PENDING));
+  if (!Object.keys(all).length) return;
+
+  SQB_ROSTER_ = null;   // снимок только что сменил ростер
+  const roster = sqbRoster_(ss);
+  if (!roster.ts) return;
+  const due = Object.keys(all).filter(function (sid) { return (all[sid].at || 0) < roster.ts.getTime(); });
+  if (!due.length) return;
+
+  const sh = sqbBattlesSheet_(ss);
+  const H = SQB.HDR, iOurs = H.indexOf('our_players'), iPend = H.indexOf('pending_ours');
+  const lr = sh ? sh.getLastRow() : 0;
+  const sids = lr > 1 ? sh.getRange(2, 1, lr - 1, 1).getValues().map(function (r) { return String(r[0]); }) : [];
+  let returned = 0;
+  due.forEach(function (sid) {
+    const nicks = all[sid].nicks || [];
+    delete all[sid];
+    const i = sids.indexOf(sid);
+    if (i < 0) { log_('squadron: бой ' + sid + ' не найден — кандидаты ' + nicks.join(', ') + ' сняты'); return; }
+    const cell = sh.getRange(i + 2, iOurs + 1);
+    const ours = String(cell.getValue() || '').split(',').map(function (n) { return n.trim(); }).filter(String);
+    nicks.forEach(function (n) {
+      if (roster.nicks[n]) {
+        if (ours.indexOf(n) < 0) ours.push(n);
+        returned++;
+        log_('squadron: бой ' + sid + ' — ' + n + ' появился в ростере, возвращён в бой');
+      } else {
+        log_('squadron: бой ' + sid + ' — ' + n + ' в ростере так и не появился, убран');
+      }
+    });
+    cell.setValue(sqbText_(ours.join(', ')));
+    sh.getRange(i + 2, iPend + 1).setValue('');
+  });
+  if (Object.keys(all).length) props.setProperty(SQB.PROP_PENDING, JSON.stringify(all));
+  else props.deleteProperty(SQB.PROP_PENDING);
+  if (returned) sqbRebuildAnalytics_(ss);
+}
+
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  ОТЧЁТЫ В DISCORD                                             ║
 // ╚══════════════════════════════════════════════════════════════╝
@@ -2308,7 +2390,7 @@ function wtModule_squadron() {
     },
     systemSheets: [SQB.RATINGS, SQB.CLANS, SQB.PROBES],
     propPrefixes: ['SQB_'],
-    onSnapshot: sqbRememberClanRating_,
+    onSnapshot: sqbOnSnapshot_,
     onRename: sqbRenameNick_,
   };
 }
@@ -2546,6 +2628,100 @@ function sqbRepairRenamedNicks_(apply) {
   });
   if (!apply) Logger.log('это только план — применить: sqbRepairRenamedNicksApply()');
   else sqbRebuildAnalytics_(ss);
+}
+
+/**
+ * Полковые: записи без профиля (userId -1) в старых боях ⚔️SqB — только журнал.
+ * Ничего не пишет; Replay читается бесплатно, по куки.
+ */
+// Наши id в хронике не хранятся, поэтому подозрительный ник — тот, кого нет
+// ни в одном снимке, ни в Activity Log, ни в UID_MAP; его id берётся из
+// реплея того же боя в выгрузке соигрока из ростера. У соперников id лежат
+// в enemy_ids. Для каждого находка — в архиве ли уже сезон и попал ли ник
+// в свёртку или в отправленный итог.
+function diagSqbPhantoms() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  SQB_ROSTER_ = null;
+  const roster = sqbRoster_(ss), season = seasonId_(new Date());
+  const sh = sqbBattlesSheet_(ss);
+  if (!sh || sh.getLastRow() < 2) { Logger.log('боёв нет'); return; }
+  const H = SQB.HDR, col = function (k) { return H.indexOf(k); };
+  const w = Math.min(sh.getLastColumn(), H.length);
+  const data = sh.getRange(2, 1, sh.getLastRow() - 1, w).getValues();
+
+  const seen = {};
+  const snap = ss.getSheetByName(SHEETS.SNAPSHOTS);
+  if (snap && snap.getLastRow() > 1) snap.getRange(2, SC.NICK + 1, snap.getLastRow() - 1, 1).getValues()
+    .forEach(function (r) { if (r[0]) seen[String(r[0])] = true; });
+  const al = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
+  if (al && al.getLastRow() > 1) al.getRange(2, AL.NICK + 1, al.getLastRow() - 1, 1).getValues()
+    .forEach(function (r) { if (r[0]) seen[String(r[0])] = true; });
+  Object.keys(getUidMap_()).forEach(function (n) { seen[n] = true; });
+
+  const ar = ss.getSheetByName(SQB.ARCHIVE);
+  const arch = (ar && ar.getLastRow() > 1) ? ar.getRange(2, 1, ar.getLastRow() - 1, SQB.SEASONS_HDR.length).getValues() : [];
+  const archNote = function (nick) {
+    const hits = [];
+    arch.forEach(function (a) {
+      if (String(a[1]) === 'player' && String(a[2]) === nick) hits.push('свёртка ' + a[0] + ' (' + a[3] + ' боёв)');
+      if (String(a[1]) === 'report' && String(a[5]).indexOf(nick) >= 0) hits.push('итог ' + a[0] + ' (' + a[2] + ')');
+    });
+    return hits.length ? hits.join('; ') : 'в архиве нет';
+  };
+  const line = function (r, side, nick, uid) {
+    const s = String(r[col('season')]);
+    Logger.log([String(r[col('ended_utc')]), String(r[0]), side, nick, 'id ' + uid,
+                roster.nicks[nick] ? 'в ростере' : 'не в ростере',
+                s === season ? 'сезон текущий' : 'сезон ' + s + ' — ' + archNote(nick)].join(' · '));
+  };
+
+  Logger.log('1. Соперники с userId -1');
+  let enemy = 0;
+  data.forEach(function (r) {
+    const ids = String(r[col('enemy_ids')] || '').split(',');
+    const names = String(r[col('enemy_names')] || '').split('|');
+    ids.forEach(function (id, k) { if (id.trim() === '-1') { enemy++; line(r, 'соперник', names[k] || '?', '-1'); } });
+  });
+  if (!enemy) Logger.log('   нет');
+
+  Logger.log('2. Наши: ники, которых нет ни в снимках, ни в Activity Log, ни в UID_MAP');
+  let ours = 0, fetched = 0;
+  data.forEach(function (r) {
+    const nicks = String(r[col('our_players')] || '').split(',').map(function (n) { return n.trim(); }).filter(String);
+    const odd = nicks.filter(function (n) { return !seen[n] && !roster.nicks[n]; });
+    if (!odd.length) return;
+    const ended = parseSnapTs_(r[col('ended_utc')]);
+    const mates = nicks.filter(function (n) { return roster.nicks[n]; });
+    let team = null;
+    for (let m = 0; m < Math.min(2, mates.length) && !team && ended; m++) {
+      for (let page = 1; page <= SQB.SCAN_MAX_PAGES && !team; page++) {
+        const res = fetchReplaysForPlayer_(mates[m], SQB.SCAN_PAGE_SIZE, page, 'clanBattle');
+        fetched++;
+        if (!res.ok || !(res.items || []).length) break;
+        const it = res.items.filter(function (x) { return x.sessionIdHex === String(r[0]); })[0];
+        if (it) Object.keys(it.players || {}).forEach(function (t) {
+          if ((it.players[t] || []).some(function (p) { return p.name === mates[m]; })) team = it.players[t];
+        });
+        const last = res.items[res.items.length - 1];
+        if (last.endTime * 1000 < ended.getTime() - 3600000) break;
+      }
+    }
+    odd.forEach(function (n) {
+      const p = team && team.filter(function (x) { return x.name === n; })[0];
+      ours++;
+      line(r, 'наши' + (team ? ' (в команде ' + team.length + ')' : ''), n, p ? String(p.userId) : 'реплей не найден');
+    });
+  });
+  if (!ours) Logger.log('   нет');
+
+  Logger.log('3. Кандидаты, ждущие снимка (pending_ours)');
+  let pend = 0;
+  if (col('pending_ours') < w) data.forEach(function (r) {
+    const p = String(r[col('pending_ours')] || '');
+    if (p) { pend++; Logger.log('   ' + r[col('ended_utc')] + ' · ' + r[0] + ' · ' + p); }
+  });
+  Logger.log(pend ? '   в свойстве: ' + (PropertiesService.getScriptProperties().getProperty(SQB.PROP_PENDING) || 'пусто') : '   нет');
+  Logger.log('запросов Replay: ' + fetched);
 }
 
 // ╔══════════════════════════════════════╗

@@ -25,7 +25,10 @@ Google Apps Script + Google Sheets. Код синхронизируется с A
 ## Версии
 
 - Версия проекта одна — `VERSION` в `wt_config.gs` (видна в меню). Повышается
-  при `clasp push`, и вместе с ней: git-тег `vX.Y.Z` и запись в `CHANGELOG.md`.
+  только когда меняется ядро (любой файл `src/`, кроме модулей), и вместе с ней:
+  git-тег `vX.Y.Z` и запись в `CHANGELOG.md`. Правка одного модуля поднимает
+  только версию модуля и даёт запись в `CHANGELOG.md` под модулем; версия
+  проекта и тег не меняются.
 - У модулей (`wt_squadron.gs`, `wt_discord.gs`) и у `tools/wt_backfill_once.gs`
   своя версия — константа в начале файла (`SQUADRON_VERSION`, `DISCORD_VERSION`,
   `BACKFILL_VERSION`). Повышается при каждой правке этого файла.
@@ -35,7 +38,8 @@ Google Apps Script + Google Sheets. Код синхронизируется с A
 - `clasp push` перезаписывает живой скрипт в Google — выполнять только после
   явного подтверждения. Коммит в git делать до push, чтобы было куда откатиться.
 - Перед коммитом правки кода — стенд: `node tools/harness/golden.js` (58/58) и
-  `node tools/harness/modules.js` (ядро при любом наборе модулей).
+  `node tools/harness/modules.js` (ядро при любом наборе модулей); при правке
+  полковых — ещё `node tools/harness/squadron.js`.
 - Модули (`wt_squadron.gs`, `wt_discord.gs`) ядро находит через `wtModule_<имя>()`;
   ядро не должно звать функции модуля мимо `wtModuleOn_` / описания модуля.
 - Перед каждым `clasp push` сверять `src/` с живым скриптом: `clasp pull` во
