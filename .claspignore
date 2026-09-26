@@ -1,0 +1,5 @@
+# Пути — от rootDir (src/). Отправляется только код скрипта.
+**/**
+!appsscript.json
+!*.gs
+wt_secrets.example.gs

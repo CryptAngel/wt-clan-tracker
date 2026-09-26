@@ -1,0 +1,7 @@
+{
+  "scriptId": "YOUR_SCRIPT_ID",
+  "rootDir": "src",
+  "scriptExtensions": [".gs"],
+  "htmlExtensions": [".html"],
+  "jsonExtensions": [".json"]
+}

@@ -1,0 +1,31 @@
+# Node / clasp
+node_modules/
+npm-debug.log*
+*.log
+.clasprc.json
+
+# Секреты и локальные настройки. wt_secrets.gs живёт только в Google (clasp pull)
+src/wt_secrets.gs
+.env
+.env.*
+
+# Эталоны из игры по нашему полку — только локально
+docs/references.md
+
+# ID своего скрипта — у каждого свой; шаблон — .clasp.example.json
+.clasp.json
+
+# Рабочий журнал подготовки релиза — только локально
+docs/cleanup.md
+
+# Выгрузки таблицы с данными игроков
+.data/
+*.xlsx
+*.csv
+
+# ОС и редакторы
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+.idea/
