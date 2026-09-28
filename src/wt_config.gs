@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Растёт при clasp push — вместе с git-тегом и записью в CHANGELOG.md.
-const VERSION = '4.2.0';
+const VERSION = '4.2.1';
 
 const CONFIG = {
   // CLAN_URL, CYCLE_ANCHOR, GOAL_TARGET — умолчания: живые значения в листе

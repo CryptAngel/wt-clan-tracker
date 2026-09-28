@@ -10,7 +10,7 @@ const root = path.resolve(__dirname, '../..');
 const NICKS = ['_Hagen_', 'Рыбак_сталин', 'YBunnywrote', 'Bisma', 'Lex_L', 'StormCrow_', 'Changmen Shark',
   'ChaosBoi420', 'ozols81', 'leowpold', 'bigosik1', 'f1lot', 'Angry_D', 'Khamyak', 'PersonalJesus44',
   'Дядя Фёдор', 'mft888', 'Тысяча сакур', 'SpawnUROPPantsir', 'TechnoFalcon', 'вазелиновый хач',
-  'Na_Zle', 'KasKuBii'];
+  'Na_Zle', 'KasKuBii', 'Renamed#8567', 'BABKIN_PUK'];
 const CLANS = ['14FLM', 'Fourteen Flames', 'Fourteen%20Flames', 'PROSTO DRUGOY', 'RuSHP', 'RUSSIAN SAILORS'];
 const RULES = [
   ['ник игрока', new RegExp(NICKS.map(n => n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|'))],

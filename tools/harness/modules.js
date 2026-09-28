@@ -133,7 +133,8 @@ for (const sc of SCENARIOS) {
   });
   step('showVersion', () => p.call('showVersion'));
   const ver = p.gas.state.uiCalls.filter(c => c[0] === 'alert').pop();
-  check(ver && /4\.2\.0/.test(ver[1]), 'showVersion: ' + (ver ? ver[1].replace(/\n/g, ' | ') : 'нет окна'));
+  const version = vm.runInContext('VERSION', p.ctx);
+  check(ver && ver[1].includes('WT Clan Tracker ' + version), 'showVersion: ' + (ver ? ver[1].replace(/\n/g, ' | ') : 'нет окна'));
 
   // Константы модуля (const) в globalThis не попадают — как в Apps Script;
   // поэтому ядро проверяет их через typeof, а globalThis годится только для

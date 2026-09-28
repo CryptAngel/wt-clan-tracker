@@ -746,6 +746,7 @@ function runClanSnapshot(forcedCycle) {
       // Alumni detection AND rename-candidate detection (Block 4.1) from a
       // single snapshot read instead of two.
       const diff = diffRoster_(ss, currentNicks);
+      applyInClanRenames_(ss, diff, members);
       detectAlumni_(ss, diff.departed, diff.prevTs, now);
 
       if (diff.departed.length && diff.arrived.length) {
@@ -1153,7 +1154,73 @@ function diffRoster_(ss, currentNicks) {
   const departed = prevRows.filter(r => !curSet.has(r[SC.NICK]));
   const arrived  = currentNicks.filter(n => !prevNicks.has(n));
 
-  return { departed, arrived, prevTs };
+  const lastTs = timestamps[timestamps.length - 1];
+  const seen = new Set();
+  data.forEach(r => { if (tsToStr_(r[SC.TS]) !== lastTs) seen.add(r[SC.NICK]); });
+
+  return { departed, arrived, prevTs, seen };
+}
+
+// Переименование внутри клана видно по самому снимку: пришедший ник со
+// старой датой вступления. Новичок вступает в день прихода, вернувшийся
+// получает новую дату; старую дату приносит только смена ника. UID тут не
+// помощник: у нового ника его не будет до первого боя (28.09, Renamed#8567
+// → BABKIN_PUK висел новичком с 3960 «из ниоткуда»).
+// Защиты:
+//   • дата вступления раньше дня прошлого снимка (минус сутки на часовые
+//     пояса Gaijin) — иначе ушедший в день вступления новичок сошёлся бы с
+//     пришедшим в тот же день;
+//   • нового ника не было ни в одном прежнем снимке — ранние неполные
+//     ростеры давали «ушёл YBunnywrote, пришёл Lex_L» с одной датой;
+//   • тотал нового не меньше: между снимками он мог сыграть, а уход обнулил бы;
+//   • пара одна в обе стороны — иначе не угадываем.
+// Не пойманное здесь ловит UID после боя (rememberUid_, Type B).
+function findInClanRenames_(diff, members) {
+  if (!diff.departed.length || !diff.arrived.length || !diff.prevTs) return [];
+  const prevDay = new Date(diff.prevTs);
+  const cutoff = Date.UTC(prevDay.getUTCFullYear(), prevDay.getUTCMonth(), prevDay.getUTCDate()) - 86400000;
+
+  const byNick = {};
+  members.forEach(m => { byNick[m.nick] = m; });
+  const fresh = diff.arrived.filter(n => byNick[n] && !diff.seen.has(n));
+
+  const pairs = [];
+  diff.departed.forEach(r => {
+    const join = joinDateMs_(r[SC.JOIN]);
+    if (join === null || join >= cutoff) return;
+    const total = Number(r[SC.TOTAL]) || 0;
+    const hits = fresh.filter(n => joinDateMs_(byNick[n].joinDate) === join &&
+                                   (Number(byNick[n].totalActivity) || 0) >= total);
+    if (hits.length === 1) pairs.push({ oldNick: r[SC.NICK], newNick: hits[0] });
+  });
+  const taken = {};
+  pairs.forEach(p => { taken[p.newNick] = (taken[p.newNick] || 0) + 1; });
+  return pairs.filter(p => taken[p.newNick] === 1);
+}
+
+// Применяет переименования по снимку сразу, до detectAlumni_: старый ник ещё
+// не ушёл в Alumni, строка Activity Log одна — это Type A, история переезжает
+// целиком. Офицер не нужен: в отличие от UID (куки, реплеи), дата вступления
+// приходит со страницы полка и ошибиться не может. Пары убираются из diff —
+// игрок не попадает ни в Alumni, ни в 🆕. В 🔀 Rename Candidates — строка
+// `applied` для истории.
+function applyInClanRenames_(ss, diff, members) {
+  const pairs = findInClanRenames_(diff, members);
+  if (!pairs.length) return [];
+  const map = getUidMap_();
+  pairs.forEach(p => {
+    const uid = map[p.oldNick] || '';
+    renameNickEverywhere_(ss, p.oldNick, p.newNick);
+    recordRenameCandidates_(ss, [{
+      oldNick: p.oldNick, newNick: p.newNick, uid: uid, status: 'applied',
+      note: 'Type A (снимок: дата вступления) — применено автоматически',
+    }]);
+    log_('applyInClanRenames_: ' + p.oldNick + ' → ' + p.newNick + (uid ? ' (UID ' + uid + ')' : ''));
+  });
+  const oldSet = new Set(pairs.map(p => p.oldNick)), newSet = new Set(pairs.map(p => p.newNick));
+  diff.departed = diff.departed.filter(r => !oldSet.has(r[SC.NICK]));
+  diff.arrived  = diff.arrived.filter(n => !newSet.has(n));
+  return pairs;
 }
 
 function detectAlumni_(ss, departedRows, prevTs, now) {
@@ -2520,11 +2587,12 @@ function recordRenameCandidates_(ss, candidates) {
   const rows = candidates.map(c => [
     c.oldNick, c.newNick, c.uid, nowStr,
     c.note || 'Type A (same-snapshot UID match)',
-    'pending'
+    c.status || 'pending'
   ]);
   sh.getRange(sh.getLastRow()+1, 1, rows.length, 6).setValues(rows);
-  log_('recordRenameCandidates_: ' + candidates.length +
-       ' candidate(s) — review in "🔀 Rename Candidates" sheet');
+  const pending = rows.filter(r => r[5] === 'pending').length;
+  if (pending) log_('recordRenameCandidates_: ' + pending +
+                    ' candidate(s) — review in "🔀 Rename Candidates" sheet');
 }
 
 /**
