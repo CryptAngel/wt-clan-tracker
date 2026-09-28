@@ -39,7 +39,8 @@ Google Apps Script + Google Sheets. Код синхронизируется с A
   явного подтверждения. Коммит в git делать до push, чтобы было куда откатиться.
 - Перед коммитом правки кода — стенд: `node tools/harness/golden.js` (58/58) и
   `node tools/harness/modules.js` (ядро при любом наборе модулей); при правке
-  полковых — ещё `node tools/harness/squadron.js`.
+  полковых — ещё `node tools/harness/squadron.js`, Discord —
+  `node tools/harness/discord.js`.
 - Модули (`wt_squadron.gs`, `wt_discord.gs`) ядро находит через `wtModule_<имя>()`;
   ядро не должно звать функции модуля мимо `wtModuleOn_` / описания модуля.
 - Перед каждым `clasp push` сверять `src/` с живым скриптом: `clasp pull` во

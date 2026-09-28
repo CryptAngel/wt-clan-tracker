@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const DISCORD_VERSION = '4.1.0';
+const DISCORD_VERSION = '4.2.0';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -45,6 +45,12 @@ const DISCORD = {
   // Sheets на пересчёте, см. knowledge.md §8, п. 5).
   ICON_CELL: { sheet: 'D', row: 1, col: 14 },
 };
+
+// Сила улики «этот участник — этот игрок». rule — имя по правилу сервера
+// («Ник», «Ник (Имя)», «(Имя) Ник»); found — ник стоит внутри имени, но имя
+// не по правилу («-Nick_42- 野呂»): связь есть, статус mismatch, чтобы
+// ложное совпадение было видно, а не тихо; manual — связь офицера в листе D.
+const DISCORD_RANK = { found: 2, rule: 3, manual: 4 };
 
 // Значок Discord как PNG 32×32 в base64, по одному на цвет: перекрасить
 // картинку в GAS нечем, графики в нём нет. Круг — цвет, знак — белый.
@@ -633,7 +639,9 @@ function discordWriteRows_(sh, oldRows, newRows) {
 // ── Сверка: участники + прошлые связи → новые строки D ──────────
 
 // Однозначность в обе стороны: у участника один игрок, у игрока один
-// участник. Ручные связи главнее автоматики, связь auto липкая.
+// участник. Ник достаётся сильнейшей улике (discordEvidence_): ручная связь
+// главнее автоматики, действующая связь держит ник при равенстве, auto
+// липкая. Возвращает и то, что пишет скан, и то, что показывает сухой прогон.
 function discordReconcile_(oldRows, members, rolesById, roster, now) {
   const nowIso = now.toISOString();
   const excl = {};
@@ -654,6 +662,7 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
   const present = {};
   const events = [];
   let added = 0, returned = 0, leftNow = 0, guests = 0;
+  const guestNames = [];
 
   // 1. Поля участника: имя, роли, вход; новые строки; возвращения.
   //    Гости и игроки других игр в D не пишутся — только те, чьё имя
@@ -670,8 +679,8 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
       rowById[id] = i;
     }
     if (i === undefined) {
-      const hit = discordMatchName_(discordDisplayName_(m), index);
-      if (!hit.nick && !hit.why) { guests++; return; }
+      const hit = discordEvidence_(discordDisplayName_(m), index);
+      if (!hit.nick && !hit.why) { guests++; guestNames.push(discordDisplayName_(m)); return; }
       const r = D_SCHEMA.map(function () { return ''; });
       r[DC.DISCORD_ID] = id;
       r[DC.FIRST_SEEN] = nowIso;
@@ -709,70 +718,84 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
     return roster.inRoster[r[DC.NICK]] ? r[DC.NICK] : '';
   };
 
-  // 4. Занятые ники: ручные связи присутствующих и липкие auto, чьё имя
-  //    ни на кого другого однозначно не указывает.
-  const taken = {};
-  const claims = {};   // ник → [индексы строк]
+  // 4. Заявки: каждый присутствующий заявляется на один ник. Ручная строка —
+  //    на свой; остальные — на ник, на который указывает имя, с рангом улики;
+  //    связанный, чьё имя больше ни на кого не указывает, — на свой ник как
+  //    по правилу: связь переживает смену имени в Discord (липкость).
+  const ev = {}, bids = {}, holder = {};
+  const bid = function (nick, i, rank) { (bids[nick] = bids[nick] || []).push({ i: i, rank: rank }); };
   rows.forEach(function (r, i) {
-    const id = r[DC.DISCORD_ID];
-    if (!present[id]) return;
-    const excluded = discordHasRole_(r[DC.ROLES], excl);
-    if (r[DC.LINK] === 'manual') {
-      const cn = curNick(r);
-      if (cn) taken[cn] = id;
-      return;
-    }
-    if (excluded) {
+    if (!present[r[DC.DISCORD_ID]]) return;
+    const cn = curNick(r);
+    if (r[DC.LINK] === 'manual') { if (cn) bid(cn, i, DISCORD_RANK.manual); return; }
+    if (discordHasRole_(r[DC.ROLES], excl)) {
       if (r[DC.LINK] === 'auto') { r[DC.LINK] = ''; r[DC.NICK] = ''; r[DC.WT_UID] = ''; }
       return;
     }
-    const m = discordMatchName_(r[DC.NAME], index);
-    const cn = r[DC.LINK] === 'auto' ? curNick(r) : '';
-    if (cn && m.nick === cn) { taken[cn] = id; return; }
-    if (m.nick) { (claims[m.nick] = claims[m.nick] || []).push(i); return; }
-    if (cn) { taken[cn] = id; return; }        // липкая связь, имя не совпадает
-    if (m.why) r[DC.NOTE] = m.why;
+    const held = r[DC.LINK] === 'auto' ? cn : '';
+    if (held) holder[held] = i;
+    const e = ev[i] = discordEvidence_(r[DC.NAME], index);
+    if (e.why) r[DC.NOTE] = e.why;
+    if (e.nick) bid(e.nick, i, e.rank);
+    else if (held) bid(held, i, DISCORD_RANK.rule);
   });
 
-  // 5. Разбор претензий: свободный ник и единственный претендент.
-  Object.keys(claims).forEach(function (nick) {
-    const list = claims[nick];
-    if (taken[nick] || list.length > 1) {
-      const why = taken[nick] ? 'ник ' + nick + ' уже связан' :
-        'на ' + nick + ' претендуют ' + list.length;
-      list.forEach(function (i) {
-        const r = rows[i];
-        r[DC.NOTE] = why;
-        // Претендент со старой auto-связью её сохраняет.
-        const cn = r[DC.LINK] === 'auto' ? curNick(r) : '';
-        if (cn && !taken[cn]) taken[cn] = r[DC.DISCORD_ID];
-      });
-      return;
-    }
-    const r = rows[list[0]];
+  // 5. Ник уходит к сильнейшей заявке. Ручная бьёт всех; действующая связь
+  //    держит ник при равенстве. Поэтому связь по вхождению уступает
+  //    претенденту по правилу, а связь по правилу и липкая — только ручной.
+  //    Равные сильнейшие без действующей связи — спорно, ник ничей.
+  const winner = {}, won = {};
+  Object.keys(bids).forEach(function (nick) {
+    const list = bids[nick];
+    const top = Math.max.apply(null, list.map(function (b) { return b.rank; }));
+    const best = list.filter(function (b) { return b.rank === top; });
+    let w = -1;
+    if (top === DISCORD_RANK.manual) w = best[0].i;
+    else if (best.some(function (b) { return b.i === holder[nick]; })) w = holder[nick];
+    else if (best.length === 1) w = best[0].i;
+    if (w >= 0) { winner[nick] = w; won[w] = nick; }
+    list.forEach(function (b) {
+      if (b.i !== w) rows[b.i][DC.NOTE] = w >= 0 ? 'ник ' + nick + ' уже связан' : 'на ' + nick + ' претендуют ' + best.length;
+    });
+  });
+  // Ничей ник остаётся у прежней связи, если та не ушла к другому нику.
+  Object.keys(holder).forEach(function (nick) {
+    const i = holder[nick];
+    if (winner[nick] === undefined && won[i] === undefined) { winner[nick] = i; won[i] = nick; }
+  });
+
+  Object.keys(winner).forEach(function (nick) {
+    const i = winner[nick], r = rows[i];
+    if (r[DC.LINK] === 'manual') return;
     const before = r[DC.LINK] === 'auto' ? curNick(r) : '';
-    if (before && before !== nick) {
+    if (before === nick) return;
+    const h = holder[nick];
+    if (h !== undefined && h !== i) {
+      events.push('🔀 ' + discordMd_(nick) + ': ' + discordMd_(rows[h][DC.NAME]) + ' → ' + discordMd_(r[DC.NAME]));
+    } else if (before) {
       r[DC.NOTE] = 'перепривязан ' + before + ' → ' + nick;
       events.push('🔀 ' + discordMd_(r[DC.NAME]) + ': ' + discordMd_(before) + ' → ' + discordMd_(nick));
-    } else if (!before) {
-      events.push('🔗 ' + discordMd_(r[DC.NAME]) + ' ↔ ' + discordMd_(nick));
+    } else {
+      events.push('🔗 ' + discordMd_(r[DC.NAME]) + ' ↔ ' + discordMd_(nick) +
+                  (ev[i].rank === DISCORD_RANK.found ? ' ⚠️ имя не по правилу' : ''));
     }
-    r[DC.LINK] = 'auto';
-    r[DC.NICK] = nick;
-    taken[nick] = r[DC.DISCORD_ID];
+    // UID — от нового ника (ниже, в статусе): по старому curNick вернул бы прежний.
+    r[DC.LINK] = 'auto'; r[DC.NICK] = nick; r[DC.WT_UID] = '';
+  });
+  // Auto-связь, чей ник ушёл к более сильной улике.
+  rows.forEach(function (r, i) {
+    if (r[DC.LINK] !== 'auto' || !present[r[DC.DISCORD_ID]] || won[i] !== undefined) return;
+    const cn = curNick(r);
+    if (!cn || winner[cn] === undefined) return;
+    r[DC.NOTE] = 'ник ' + cn + ' перешёл к ' + rows[winner[cn]][DC.NAME];
+    r[DC.LINK] = ''; r[DC.NICK] = ''; r[DC.WT_UID] = '';
   });
 
-  // 6. Итоговые поля и статусы.
+  // 6. Итоговые поля и статусы. ok — имя по правилу для своего ника; иначе
+  //    mismatch с пометкой, чего именно не хватает.
   const counts = {};
-  rows.forEach(function (r) {
+  rows.forEach(function (r, i) {
     const id = r[DC.DISCORD_ID];
-    const held = curNick(r);
-    // Игрок ушёл из клана — связь хранится как история (статус notclan).
-    if (r[DC.LINK] === 'auto' && present[id] && held && taken[held] !== id) {
-      // Связь уступлена другому (не должно случаться, но не молча).
-      r[DC.NOTE] = r[DC.NOTE] || 'связь снята: ник занят';
-      r[DC.LINK] = ''; r[DC.NICK] = ''; r[DC.WT_UID] = '';
-    }
     let status;
     const cn = curNick(r);
     if (!id) {
@@ -787,8 +810,14 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
       if (cn) {
         r[DC.NICK] = cn;
         r[DC.WT_UID] = roster.uidByNick[cn] || r[DC.WT_UID];
-        status = discordMatchName_(r[DC.NAME], index).nick === cn ? 'ok' : 'mismatch';
-        if (status === 'mismatch' && !r[DC.NOTE]) r[DC.NOTE] = 'имя в Discord не совпадает с ником';
+        const e = ev[i] || discordEvidence_(r[DC.NAME], index);
+        if (e.nick === cn && e.rank === DISCORD_RANK.rule) {
+          status = 'ok';
+        } else {
+          status = 'mismatch';
+          if (!r[DC.NOTE]) r[DC.NOTE] = e.nick === cn
+            ? 'ник в имени есть, но не по правилу «Ник (Имя)»' : 'имя в Discord не совпадает с ником';
+        }
       } else {
         status = 'notclan';
         r[DC.NOTE] = r[DC.NOTE] || 'игрока нет в ростере';
@@ -796,15 +825,14 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
     } else if (discordHasRole_(r[DC.ROLES], excl)) {
       status = 'excluded';
     } else {
-      status = String(r[DC.NOTE]).indexOf('претендуют') >= 0 || String(r[DC.NOTE]).indexOf('двумя') >= 0
-        ? 'ambiguous' : 'none';
+      status = String(r[DC.NOTE]).indexOf('претендуют') >= 0 ? 'ambiguous' : 'none';
     }
     r[DC.STATUS] = status;
     counts[status] = (counts[status] || 0) + 1;
   });
 
   return { rows: rows, events: events, counts: counts,
-           added: added, returned: returned, leftNow: leftNow, guests: guests };
+           added: added, returned: returned, leftNow: leftNow, guests: guests, guestNames: guestNames };
 }
 
 function discordLogin_(s) {
@@ -816,40 +844,64 @@ function discordHasRole_(rolesText, excl) {
   return String(rolesText).split(', ').some(function (n) { return excl[n]; });
 }
 
+// Ростер по нормализованному ключу. Два ника с одним ключом — оба в списке:
+// имя, указывающее на такой ключ, спорно, а не молча отдано последнему.
 function discordRosterIndex_(nicks) {
-  const byKey1 = {}, byKey2 = {};
+  const byKey = {};
   nicks.forEach(function (nick) {
-    byKey1[discordKey1_(nick)] = nick;
-    const k2 = discordKey2_(nick);
-    (byKey2[k2] = byKey2[k2] || []).push(nick);
+    const k = discordKey2_(nick);
+    if (k) (byKey[k] = byKey[k] || []).push(nick);
   });
-  return { byKey1: byKey1, byKey2: byKey2 };
+  return { byKey: byKey };
 }
 
-// Имя участника → { nick, level } | { why } | {}. Уровень 1 — как
-// написано; уровень 2 — нормализованно и только по ключу, уникальному в
-// ростере (пара «елка» / «ёлка» автоматикой не решается).
-function discordMatchName_(name, index) {
-  const cands = discordCandidates_(String(name || ''));
-  const h1 = {};
-  cands.forEach(function (c) { if (index.byKey1[c]) h1[index.byKey1[c]] = true; });
-  let hits = Object.keys(h1), level = 1;
-  const collisions = [];
-  if (!hits.length) {
-    const h2 = {};
-    cands.forEach(function (c) {
-      const list = index.byKey2[discordKey2_(c)];
-      if (!list) return;
-      if (list.length === 1) h2[list[0]] = true;
-      else collisions.push(list.join(' / '));
-    });
-    hits = Object.keys(h2);
-    level = 2;
-  }
-  if (hits.length === 1) return { nick: hits[0], level: level };
-  if (hits.length > 1) return { why: 'претендуют сразу на: ' + hits.join(', ') };
-  if (collisions.length) return { why: 'ключ занят двумя: ' + collisions.join('; ') };
-  return {};
+// Улика из имени участника: { nick, rank } | { why } | {}. Ранги
+// (DISCORD_RANK): rule — имя по правилу сервера (discordCandidates_),
+// found — ник стоит внутри имени (discordFindNicks_). Кто это — решает
+// сильнейшая улика; несколько ников на ней — спорно.
+function discordEvidence_(name, index) {
+  name = String(name || '');
+  const rank = {};
+  const put = function (nick, r) { if ((rank[nick] || 0) < r) rank[nick] = r; };
+  discordCandidates_(name).forEach(function (c) {
+    (index.byKey[discordKey2_(c)] || []).forEach(function (n) { put(n, DISCORD_RANK.rule); });
+  });
+  discordFindNicks_(name, index).forEach(function (n) { put(n, DISCORD_RANK.found); });
+  const nicks = Object.keys(rank);
+  if (!nicks.length) return {};
+  const top = Math.max.apply(null, nicks.map(function (n) { return rank[n]; }));
+  const best = nicks.filter(function (n) { return rank[n] === top; });
+  return best.length === 1 ? { nick: best[0], rank: top } : { why: 'претендуют сразу на: ' + best.join(', ') };
+}
+
+// Ники, стоящие в имени между разделителями: «-Nick_42- 野呂», «Катя Grey».
+// Разделитель — край имени или символ, которого в нике не бывает, иначе
+// «Wolf_D» нашёлся бы в «Wolf_Dog», а «Tank» — в «Tank#1». Из
+// вложенных вхождений берётся длинное: в «Grey Fox 🔥» стоит и «Grey», но
+// имя про «Grey Fox».
+function discordFindNicks_(name, index) {
+  const hay = discordKey2_(name), found = [];
+  Object.keys(index.byKey).forEach(function (k) {
+    for (let at = hay.indexOf(k); at >= 0; at = hay.indexOf(k, at + 1)) {
+      if (discordNickChar_(hay.charAt(at - 1)) || discordNickChar_(hay.charAt(at + k.length))) continue;
+      index.byKey[k].forEach(function (nick) { found.push({ nick: nick, a: at, b: at + k.length }); });
+    }
+  });
+  const out = {};
+  found.forEach(function (f) {
+    const inner = found.some(function (g) { return g.a <= f.a && g.b >= f.b && g.b - g.a > f.b - f.a; });
+    if (!inner) out[f.nick] = true;
+  });
+  return Object.keys(out);
+}
+
+// Символ, который бывает в нике. Правило Gaijin: буквы, цифры, «_», «-» и
+// пробел в середине. «#» и «@» игрок не вводит, но они приходят системными
+// хвостами — «Renamed#NNNN» после принудительной смены, «…@live»/«…@psn» у
+// консольных (замер ростера 28.09). Пробел бывает только внутри ника,
+// поэтому на краю он разделитель.
+function discordNickChar_(ch) {
+  return !!ch && /[\p{L}\p{N}_\-#@]/u.test(ch);
 }
 
 // ── Значок в ячейке ──────────────────────────────────────────────
@@ -1343,31 +1395,31 @@ function dryRunDiscordMatch() {
   const fetched = discordFetchMembers_(token, g.id);
   if (fetched.error) { discordExplain_('участники', fetched.error); return; }
 
-  const roster = getLatestNicks_(ss).map(String);
-  const res = discordMatch_(fetched.members, roles, roster);
-  const s = res.stats;
+  // Тот же разбор, что у скана, по тем же строкам D — но без записи. Так
+  // прогон показывает ровно то, что сделает следующий скан.
+  const members = fetched.members.filter(function (m) { return !(m.user && m.user.bot); });
+  const sh = ss.getSheetByName(DISCORD.SHEET);
+  const old = sh ? discordReadRows_(sh) : [];
+  const res = discordReconcile_(old, members, roles, discordRoster_(ss), new Date());
+  res.members = members.length;
   Logger.log('');
-  Logger.log('═══ ИТОГ ═══');
-  Logger.log('Участников Discord: ' + fetched.members.length +
-             ' (ботов ' + s.bots + ', исключены ролью ' + s.excluded + ')');
-  Logger.log('Игроков в ростере:  ' + roster.length);
-  Logger.log('Сопоставлено:       ' + res.links.length +
-             ' (' + Math.round(100 * res.links.length / Math.max(1, roster.length)) + '% ростера)' +
-             ' — точно ' + s.level1 + ', после нормализации ' + s.level2);
-  Logger.log('Неоднозначно:       ' + res.ambiguous.length);
-  Logger.log('Игроков без пары:   ' + res.rosterUnmatched.length);
-  Logger.log('Участников без пары: ' + res.membersUnmatched.length);
+  Logger.log('═══ ИТОГ (как после скана) ═══');
+  Logger.log(discordScanSummary_(res));
 
-  discordLogSection_('Сопоставлено после нормализации (проверить глазами)',
-    res.links.filter(function (l) { return l.level === 2; }).map(function (l) { return l.name + '  →  ' + l.nick; }));
-  discordLogSection_('Неоднозначно', res.ambiguous.map(function (a) { return a.name + '  →  ' + a.why; }));
-  discordLogSection_('Исключены ролью, но имя совпадает с игроком',
-    res.excludedHits.map(function (e) { return e.name + '  ~  ' + e.nick; }));
-  discordLogSection_('Участники Discord без пары (не боты, не исключённые)',
-    res.membersUnmatched.map(function (m) { return m.name + '  [' + m.username + ']'; }));
-  Logger.log('');
-  Logger.log('Игроков клана без пары: ' + res.rosterUnmatched.length +
-             ' — полный список не печатаю, после скана он виден в листе D и в Report.');
+  const show = function (r) { return (r[DC.NICK] || '—') + ' · ' + (r[DC.LINK] || '—') + ' · ' + r[DC.STATUS]; };
+  const changes = [];
+  res.rows.forEach(function (r, i) {
+    const o = old[i];
+    const note = r[DC.NOTE] ? '  — ' + r[DC.NOTE] : '';
+    if (!o) changes.push('+ ' + r[DC.NAME] + '  →  ' + show(r) + note);
+    else if (show(o) !== show(r)) changes.push('~ ' + r[DC.NAME] + ':  ' + show(o) + '  ⇒  ' + show(r) + note);
+  });
+  discordLogSection_('Что изменит скан в листе D', changes);
+  discordLogSection_('События', res.events);
+  discordLogSection_('Имя не по правилу (mismatch)', res.rows.filter(function (r) {
+    return r[DC.STATUS] === 'mismatch';
+  }).map(function (r) { return r[DC.NAME] + '  ~  ' + r[DC.NICK] + '  — ' + r[DC.NOTE]; }));
+  discordLogSection_('Гости: имя ни на кого не указывает (в D не пишутся)', res.guestNames);
 }
 
 function discordLogSection_(title, lines) {
@@ -1482,21 +1534,20 @@ function discordDisplayName_(m) {
   return m.nick || (m.user && (m.user.global_name || m.user.username)) || '';
 }
 
-// Уровень 1: как написано, только края и повторные пробелы.
+// Как написано, только края и повторные пробелы.
 function discordKey1_(s) {
   return String(s).replace(/\s+/g, ' ').trim();
 }
 
-// Уровень 2: свёртка регистра, ё и совместимых символов. Грубее первого,
-// поэтому применяется только к ключам, уникальным в ростере.
+// Ключ сравнения: ещё и регистр, ё и совместимые символы (NFKC).
 function discordKey2_(s) {
   return discordKey1_(s).normalize('NFKC').toLowerCase().replace(/ё/g, 'е');
 }
 
-// Кандидаты в игровой ник из отображаемого имени. Скобки люди ставят с
-// обеих сторон, и ник бывает как снаружи («Angry_D (Данич)»), так и внутри
-// («Артём(Cat_444_1)»), поэтому берём всё. Лишние кандидаты безвредны —
-// они сверяются только с ростером.
+// Формы имени по правилу сервера: ник целиком, части в скобках допустимы.
+// Скобки ставят с обеих сторон, и ник бывает как снаружи («Angry_D (Данич)»),
+// так и внутри («Артём(Cat_444_1)»), поэтому берём всё. Совпадение формы с
+// ником — улика rule; лишние формы безвредны, они сверяются только с ростером.
 function discordCandidates_(name) {
   const out = {};
   const add = s => { const k = discordKey1_(s); if (k) out[k] = true; };
@@ -1507,93 +1558,4 @@ function discordCandidates_(name) {
   let m;
   while ((m = re.exec(name)) !== null) add(m[1] !== undefined ? m[1] : m[2]);
   return Object.keys(out);
-}
-
-// Однозначность в обе стороны: у участника один игрок, у игрока один
-// участник. Всё остальное — ambiguous, решает офицер. Тихая ложная связь
-// хуже видимого пробела.
-function discordMatch_(members, rolesById, roster) {
-  const stats = { bots: 0, excluded: 0, level1: 0, level2: 0 };
-  const excludedSet = {};
-  DISCORD.EXCLUDED_ROLES.forEach(n => { excludedSet[n] = true; });
-
-  const byKey1 = {};
-  const byKey2 = {};
-  roster.forEach(nick => {
-    byKey1[discordKey1_(nick)] = nick;
-    const k2 = discordKey2_(nick);
-    (byKey2[k2] = byKey2[k2] || []).push(nick);
-  });
-
-  const claims = [];
-  const ambiguous = [];
-  const excludedHits = [];
-  const membersUnmatched = [];
-
-  members.forEach(m => {
-    const u = m.user || {};
-    if (u.bot) { stats.bots++; return; }
-    const name = discordDisplayName_(m);
-    const cands = discordCandidates_(name);
-
-    const hits1 = {};
-    cands.forEach(c => { if (byKey1[c]) hits1[byKey1[c]] = true; });
-    let hits = Object.keys(hits1);
-    let level = 1;
-    const collisions = [];
-    if (!hits.length) {
-      const hits2 = {};
-      cands.forEach(c => {
-        const list = byKey2[discordKey2_(c)];
-        if (!list) return;
-        if (list.length === 1) hits2[list[0]] = true;
-        else collisions.push(list.join(' / '));
-      });
-      hits = Object.keys(hits2);
-      level = 2;
-    }
-
-    const isExcluded = (m.roles || []).some(id => excludedSet[rolesById[id]]);
-    if (isExcluded) {
-      stats.excluded++;
-      if (hits.length) excludedHits.push({ name: name, nick: hits.join(', ') });
-      return;
-    }
-
-    if (hits.length === 1) {
-      claims.push({ id: u.id, name: name, nick: hits[0], level: level });
-    } else if (hits.length > 1) {
-      ambiguous.push({ name: name, why: 'несколько игроков: ' + hits.join(', ') });
-    } else if (collisions.length) {
-      ambiguous.push({ name: name, why: 'ключ занят двумя: ' + collisions.join('; ') });
-    } else {
-      membersUnmatched.push({ name: name, username: u.username || '' });
-    }
-  });
-
-  const byNick = {};
-  claims.forEach(c => { (byNick[c.nick] = byNick[c.nick] || []).push(c); });
-  const links = [];
-  Object.keys(byNick).forEach(nick => {
-    const list = byNick[nick];
-    if (list.length === 1) {
-      links.push(list[0]);
-      if (list[0].level === 1) stats.level1++; else stats.level2++;
-    } else {
-      list.forEach(c => ambiguous.push({
-        name: c.name,
-        why: 'на ' + nick + ' претендуют ' + list.length + ': ' + list.map(x => x.name).join(', '),
-      }));
-    }
-  });
-
-  const linked = {};
-  links.forEach(l => { linked[l.nick] = true; });
-  const rosterUnmatched = roster.filter(n => !linked[n]).sort();
-
-  return {
-    links: links, ambiguous: ambiguous, excludedHits: excludedHits,
-    rosterUnmatched: rosterUnmatched, membersUnmatched: membersUnmatched,
-    stats: stats,
-  };
 }
