@@ -13,7 +13,8 @@ const R = JSON.parse(require('vm').runInContext('JSON.stringify(DISCORD_RANK)', 
 
 // ── Улика из имени ───────────────────────────────────────────────
 const ROSTER = ['-Nick_42-', 'Grey', 'Grey Fox', 'Wolf_D', 'Hawk', 'Tank#1', 'Tank',
-  'Nick_42', 'старый лис', 'Ёжик', 'Ежик', 'Red Moon1362@live', 'Ян'];
+  'Nick_42', 'старый лис', 'Ёжик', 'Ежик', 'Red Moon1362@live', 'Ян',
+  'Longnick12345678', 'Owl', 'Owl@psn'];
 const index = p.call('discordRosterIndex_', ROSTER);
 const ev = name => p.call('discordEvidence_', name, index);
 
@@ -57,7 +58,16 @@ const CASES = [
   ['Wolf_Dog',                 undefined,       NONE],
   ['Hawk-2',                   undefined,       NONE],
   ['Tank#12',                 undefined,       NONE],
-  ['Red Moon1362',           undefined,       NONE],   // консольный без @live — не ищем
+  ['Red Moon1362',              'Red Moon1362@live', RULE],   // хвост платформы пишет система
+  ['Red Moon1362 (Вася)',       'Red Moon1362@live', RULE],
+  ['Red Moon1362@live',         'Red Moon1362@live', RULE],
+  ['Катя Red Moon1362',         'Red Moon1362@live', FOUND],
+  ['Red Moon13620',             undefined,       NONE],   // хвост не отменяет границу
+  ['Owl',                       undefined,       AMB],    // «Owl@psn» без хвоста = «Owl»
+  ['Longnick12345678',          'Longnick12345678', RULE],   // ник предельной длины (16)
+  ['Longnick123456789 (Вася)',  'Longnick12345678', FOUND],  // обрезан при создании
+  ['XLongnick12345678',         undefined,       NONE],   // слева граница нужна
+  ['Nick_420',                  undefined,       NONE],   // не предельный — справа граница нужна
   ['Вася',                      undefined,       NONE],
   ['Grey и Hawk',              undefined,       AMB],
   ['Grey / Grey Fox',           undefined,       AMB],    // два разных вхождения

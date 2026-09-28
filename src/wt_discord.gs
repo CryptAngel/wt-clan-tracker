@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const DISCORD_VERSION = '4.2.0';
+const DISCORD_VERSION = '4.2.1';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -32,6 +32,8 @@ const DISCORD = {
   ROLES_EVERY_H: 24,
   RELAY_BUDGET_MS: 200000,  // ScraperAPI на отказе ждёт ~55 с на ключ
   STALE_H:       13,    // два пропущенных скана — Report показывает баннер
+  NICK_MAX:      16,    // предельная длина ника War Thunder (правило Gaijin)
+  PLATFORM_TAIL: /@(psn|live)$/i,   // системный хвост консольного ника
   // Окно кик-листа до полуночи границы: почасовой триггер GAS срабатывает
   // в любую минуту часа, «23:xx» может досчитать уже в чужом цикле.
   KICK_FROM_MIN: 180,
@@ -846,13 +848,24 @@ function discordHasRole_(rolesText, excl) {
 
 // Ростер по нормализованному ключу. Два ника с одним ключом — оба в списке:
 // имя, указывающее на такой ключ, спорно, а не молча отдано последнему.
+//
+// У ника бывает второй ключ — без платформенного хвоста: «X@psn» / «X@live»
+// дописывает система, в Discord люди пишут «X» (замер 28.09: бывший игрок
+// «…@psn» подписан на сервере без хвоста, из 12 консольных в ростере не был
+// связан ни один). Ключи ника предельной длины (DISCORD.NICK_MAX) — в cut:
+// такой ник мог быть обрезан, и в имени он бывает началом более длинного.
 function discordRosterIndex_(nicks) {
-  const byKey = {};
+  const byKey = {}, cut = {};
+  const add = function (k, nick) {
+    if (k && (byKey[k] = byKey[k] || []).indexOf(nick) < 0) byKey[k].push(nick);
+  };
   nicks.forEach(function (nick) {
     const k = discordKey2_(nick);
-    if (k) (byKey[k] = byKey[k] || []).push(nick);
+    add(k, nick);
+    add(discordKey2_(String(nick).replace(DISCORD.PLATFORM_TAIL, '')), nick);
+    if (Array.from(String(nick)).length === DISCORD.NICK_MAX) cut[k] = true;
   });
-  return { byKey: byKey };
+  return { byKey: byKey, cut: cut };
 }
 
 // Улика из имени участника: { nick, rank } | { why } | {}. Ранги
@@ -878,12 +891,14 @@ function discordEvidence_(name, index) {
 // Разделитель — край имени или символ, которого в нике не бывает, иначе
 // «Wolf_D» нашёлся бы в «Wolf_Dog», а «Tank» — в «Tank#1». Из
 // вложенных вхождений берётся длинное: в «Grey Fox 🔥» стоит и «Grey», но
-// имя про «Grey Fox».
+// имя про «Grey Fox». Ник предельной длины справа границы не требует: он
+// мог быть обрезан при создании — в ростере «…1995052», в Discord «…19950521».
 function discordFindNicks_(name, index) {
   const hay = discordKey2_(name), found = [];
   Object.keys(index.byKey).forEach(function (k) {
     for (let at = hay.indexOf(k); at >= 0; at = hay.indexOf(k, at + 1)) {
-      if (discordNickChar_(hay.charAt(at - 1)) || discordNickChar_(hay.charAt(at + k.length))) continue;
+      if (discordNickChar_(hay.charAt(at - 1))) continue;
+      if (!index.cut[k] && discordNickChar_(hay.charAt(at + k.length))) continue;
       index.byKey[k].forEach(function (nick) { found.push({ nick: nick, a: at, b: at + k.length }); });
     }
   });
