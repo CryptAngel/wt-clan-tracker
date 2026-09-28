@@ -175,6 +175,43 @@ console.log('\n== discordReconcile_');
     'ушедший — left, ник достаётся присутствующему');
 }
 
+// ── Ключ для Discord: удачный первым, не довёзший — в конец ─────
+{
+  const vm = require('vm');
+  vm.runInContext(`
+    var RELAY_T_ = { calls: [], bad: {}, burned: {}, fault: {} };
+    proxyPool_ = function () { return [5, 6, 7].map(function (id) { return { id: id, service: 'scraperapi', key: 'k' }; }); };
+    proxyActiveId_ = function () { return 5; };
+    proxyBurned_ = function (id) { return RELAY_T_.burned[id] || null; };
+    proxyBurn_ = function (id, why) { RELAY_T_.burned[id] = { why: why }; };
+    discordApiViaProxy_ = function (token, path, key) {
+      RELAY_T_.calls.push(key.id);
+      if (RELAY_T_.fault[key.id]) return { code: 402, proxyCode: 402, text: 'credits', fromTarget: false };
+      if (RELAY_T_.bad[key.id]) return { code: 500, proxyCode: 500, text: 'Request failed', fromTarget: false };
+      return { code: 200, json: {}, text: '{}', fromTarget: true };
+    };
+    PropertiesService.getScriptProperties().deleteProperty(DISCORD.RELAY_PROP);`, p.ctx);
+  const run = setup => JSON.parse(vm.runInContext(`(function () {
+    RELAY_T_.calls = []; ${setup}
+    const r = discordRelay_('t', '/x');
+    return JSON.stringify({ ok: r.fromTarget, calls: RELAY_T_.calls, st: discordRelayState_() });
+  })()`, p.ctx));
+
+  let r = run('RELAY_T_.bad = { 5: true };');
+  check(r.ok && r.calls.join() === '5,6' && r.st.ok === 6 && r.st.skip['5'] > 0,
+    '#5 не довёз → #6, #5 отложен: ' + JSON.stringify(r));
+  r = run('');
+  check(r.ok && r.calls.join() === '6', 'следующий час сразу с #6: ' + r.calls.join());
+  r = run('RELAY_T_.bad = { 6: true };');
+  check(r.ok && r.calls.join() === '6,7' && r.st.ok === 7, '#6 сломался → #7, отложенный #5 не трогаем: ' + r.calls.join());
+  r = run('RELAY_T_.bad = { 7: true };');
+  check(r.ok && r.calls.join() === '7,5' && r.st.ok === 5 && !r.st.skip['5'],
+    'все отложены — пробуем отложенных, ожил #5 — снова первый: ' + r.calls.join());
+  r = run('RELAY_T_.bad = {}; RELAY_T_.fault = { 5: true };');
+  check(r.ok && r.calls.join() === '5,6' && r.burned === undefined && vm.runInContext('RELAY_T_.burned[5] && RELAY_T_.burned[5].why', p.ctx) === 'quota',
+    'улика про кредиты жжёт именно #5: ' + r.calls.join());
+}
+
 const bad = p.gas.state.logs.filter(l => /is not defined|ReferenceError|TypeError/.test(l));
 check(!bad.length, 'журнал без ошибок ' + bad.join(' | '));
 console.log('\n' + (failed ? 'ПРОВАЛОВ: ' + failed : 'ВСЕ ПРОВЕРКИ ПРОШЛИ'));

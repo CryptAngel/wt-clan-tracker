@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const DISCORD_VERSION = '4.2.1';
+const DISCORD_VERSION = '4.2.2';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -31,6 +31,8 @@ const DISCORD = {
   MAX_PAGES: 10,
   ROLES_EVERY_H: 24,
   RELAY_BUDGET_MS: 200000,  // ScraperAPI на отказе ждёт ~55 с на ключ
+  RELAY_SKIP_H:  6,     // ключ, не довёзший до Discord, — в конец очереди Discord
+  RELAY_PROP:    'DISCORD_RELAY',
   STALE_H:       13,    // два пропущенных скана — Report показывает баннер
   NICK_MAX:      16,    // предельная длина ника War Thunder (правило Gaijin)
   PLATFORM_TAIL: /@(psn|live)$/i,   // системный хвост консольного ника
@@ -413,23 +415,69 @@ function discordInstallTrigger_() {
 // час Discord выжигал пул для всех. Теперь просто пробуем следующий
 // живой ключ, не меняя активный. Отказ самого Discord ключу не вина и
 // возвращается вызывающему как есть.
+//
+// Ключ, не довёзший до Discord, так и не довозит часами (28.09: #5 каждый
+// час ждал ~60 с и отдавал 500, а следующий ключ отвечал сразу — ~12 мин
+// триггеров в сутки). Поэтому помним ключ, через который Discord ответил,
+// и начинаем с него, а не довёзший откладываем для Discord на
+// RELAY_SKIP_H — в самый конец очереди, запасным. Прямая улика жжёт
+// именно этот ключ: первым теперь бывает не активный ключ пула.
 function discordRelay_(token, path) {
   const started = Date.now();
   let last = { code: 0, json: null, text: 'нет живых ключей прокси', fromTarget: false };
-  const tried = {};
-  let key = proxyCurrent_();
-  while (key && !tried[key.id] && Date.now() - started < DISCORD.RELAY_BUDGET_MS) {
-    tried[key.id] = true;
+  const st = discordRelayState_();
+  const order = discordRelayOrder_(st);
+  for (let i = 0; i < order.length && Date.now() - started < DISCORD.RELAY_BUDGET_MS; i++) {
+    const key = order[i];
+    if (proxyBurned_(key.id)) continue;
     const r = discordApiViaProxy_(token, path, key);
-    if (r.fromTarget) return r;
+    if (r.fromTarget) {
+      if (st.ok !== key.id || st.skip[key.id]) {
+        st.ok = key.id; delete st.skip[key.id];
+        discordRelaySave_(st);
+      }
+      return r;
+    }
     last = r;
     const fault = classifyProxyFailure_(key.service, r.proxyCode || r.code, r.text);
     log_('discord: ключ #' + key.id + ' ' + key.service + ' не довёз запрос (' +
          (r.proxyCode || r.code) + ', ' + (fault || 'без улики') + '): ' + String(r.text).slice(0, 120));
-    if (fault === 'quota' || fault === 'auth') { key = proxyAdvance_(fault); continue; }
-    key = proxyPool_().filter(function (e) { return !tried[e.id] && !proxyBurned_(e.id); })[0] || null;
+    if (fault === 'quota' || fault === 'auth') { proxyBurn_(key.id, fault); continue; }
+    st.skip[key.id] = Date.now() + DISCORD.RELAY_SKIP_H * 3600000;
+    if (st.ok === key.id) st.ok = null;
+    discordRelaySave_(st);
   }
   return last;
+}
+
+// { ok: id ключа, через который Discord ответил последним,
+//   skip: { id: до какого ms ключ для Discord отложен } }
+function discordRelayState_() {
+  let st = null;
+  try { st = JSON.parse(PropertiesService.getScriptProperties().getProperty(DISCORD.RELAY_PROP) || 'null'); }
+  catch (e) { st = null; }
+  st = st || {};
+  const skip = {}, now = Date.now();
+  Object.keys(st.skip || {}).forEach(function (id) { if (st.skip[id] > now) skip[id] = st.skip[id]; });
+  return { ok: st.ok != null ? st.ok : null, skip: skip };
+}
+
+function discordRelaySave_(st) {
+  PropertiesService.getScriptProperties().setProperty(DISCORD.RELAY_PROP, JSON.stringify(st));
+}
+
+// Удачный в прошлый раз → остальные по пулу, начиная с активного →
+// отложенные (раньше отложен — раньше пробуем).
+function discordRelayOrder_(st) {
+  const pool = proxyPool_();
+  const act = proxyActiveId_();
+  const a = Math.max(0, pool.map(function (e) { return e.id; }).indexOf(act));
+  const ring = pool.slice(a).concat(pool.slice(0, a));
+  const first = ring.filter(function (e) { return e.id === st.ok && !st.skip[e.id]; });
+  const rest = ring.filter(function (e) { return e.id !== st.ok && !st.skip[e.id]; });
+  const later = ring.filter(function (e) { return st.skip[e.id]; })
+    .sort(function (x, y) { return st.skip[x.id] - st.skip[y.id]; });
+  return first.concat(rest, later);
 }
 
 function discordToken_() {
