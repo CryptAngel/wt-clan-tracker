@@ -58,21 +58,22 @@ const CASES = [
   ['Wolf_Dog',                 undefined,       NONE],
   ['Hawk-2',                   undefined,       NONE],
   ['Tank#12',                 undefined,       NONE],
-  ['Red Moon1362',              'Red Moon1362@live', RULE],   // хвост платформы пишет система
-  ['Red Moon1362 (Вася)',       'Red Moon1362@live', RULE],
+  ['Red Moon1362',              'Red Moon1362@live', HINT],   // без хвоста — другой ник: офицеру
+  ['Red Moon1362 (Вася)',       'Red Moon1362@live', HINT],
   ['Red Moon1362@live',         'Red Moon1362@live', RULE],
-  ['Катя Red Moon1362',         'Red Moon1362@live', HINT],   // без хвоста и не по правилу — офицеру
-  ['Voltrix',                   'Voltrix#5',     RULE],   // хвост «#N» пишет система
-  ['Voltrix (Саша)',            'Voltrix#5',     RULE],
-  ['куки',                      'Куки#3',        RULE],
+  ['Катя Red Moon1362',         'Red Moon1362@live', HINT],
+  ['Voltrix',                   'Voltrix#5',     HINT],   // хвост «#N» пишет система
+  ['Voltrix [Никита]',          'Voltrix#5',     HINT],
+  ['куки',                      'Куки#3',        HINT],
   ['Voltrix#5',                 'Voltrix#5',     RULE],
-  ['[14FLM] Voltrix',           'Voltrix#5',     RULE],   // часть в скобках — по правилу
+  ['Voltrix#5 [Никита]',        'Voltrix#5',     RULE],
   ['Voltrix | Саша',            'Voltrix#5',     HINT],
   ['Voltrix 野呂',              'Voltrix#5',     HINT],
   ['Voltrix5',                  undefined,       NONE],
   ['Voltrix#55',                undefined,       NONE],
   ['Red Moon13620',             undefined,       NONE],   // хвост не отменяет границу
   ['Owl',                       'Owl',           RULE],   // ник целиком бьёт «Owl@psn» без хвоста
+  ['Tank',                      'Tank',          RULE],   // и «Tank#1» без хвоста
   ['Longnick12345678',          'Longnick12345678', RULE],   // ник предельной длины (16)
   ['Longnick123456789 (Вася)',  'Longnick12345678', FOUND],  // обрезан при создании
   ['XLongnick12345678',         undefined,       NONE],   // слева граница нужна
@@ -186,18 +187,23 @@ console.log('\n== discordReconcile_');
 }
 
 {
-  // Ник без хвоста по правилу — связь сразу; только внутри имени — подсказка.
-  const res = reconcile([], [member('20', 'Voltrix (Саша)'), member('21', 'Катя Owl')]);
+  // Ник без хвоста — и по правилу, и внутри имени — подсказка, не связь.
+  const res = reconcile([], [member('20', 'Voltrix [Никита]'), member('21', 'Катя Owl')]);
   const v = byId(res, '20'), o = byId(res, '21');
-  check(v && v.link === 'auto' && v.nick === 'Voltrix#5' && v.status === 'ok' && v.uid === '113646165',
-    'Voltrix (Саша) → связь auto, ok: ' + JSON.stringify(v));
-  check(o && o.status === 'hint' && o.nick === 'Owl@psn' && o.link === '' && o.uid === '' && /manual/.test(o.note),
-    'Катя Owl → hint, ник готов, link пуст: ' + JSON.stringify(o));
-  check(res.hints.length === 1 && res.hints[0].row === 3 && res.hints[0].nick === 'Owl@psn',
-    'одна подсказка, строка листа 3: ' + JSON.stringify(res.hints));
-  const again = p.call('discordReconcile_', res.rows, [member('20', 'Voltrix (Саша)'), member('21', 'Катя Owl')], {},
+  check(v && v.status === 'hint' && v.nick === 'Voltrix#5' && v.link === '' && v.uid === '' && /manual/.test(v.note),
+    'Voltrix [Никита] → hint, ник готов, link пуст: ' + JSON.stringify(v));
+  check(o && o.status === 'hint' && o.nick === 'Owl@psn' && o.link === '', 'Катя Owl → hint: ' + JSON.stringify(o));
+  check(res.hints.length === 2 && res.hints[0].row === 2 && res.hints[1].nick === 'Owl@psn' && !res.events.length,
+    'две подсказки, строки листа 2 и 3, связей нет: ' + JSON.stringify(res.hints));
+  const again = p.call('discordReconcile_', res.rows, [member('20', 'Voltrix [Никита]'), member('21', 'Катя Owl')], {},
     roster, new Date('2026-09-28T13:00:00Z'));
   check(!again.hints.length && byId(again, '21').status === 'hint', 'следующий скан: hint держится, повтора нет');
+  // Связь, которую успела сделать 4.2.3 по нику без хвоста, — назад в подсказку.
+  const was = reconcile([{ discord_id: '20', name: 'Voltrix [Никита]', link: 'auto', nick: 'Voltrix#5',
+    wt_uid: '113646165', status: 'ok' }], [member('20', 'Voltrix [Никита]')]);
+  const w = byId(was, '20');
+  check(w.status === 'hint' && w.link === '' && w.nick === 'Voltrix#5' && w.uid === '' && was.hints.length === 1,
+    'auto по нику без хвоста → hint и сообщение: ' + JSON.stringify(w));
 }
 {
   // Офицер принял: manual при готовом нике → связь; отказал: manual и пустой nick.

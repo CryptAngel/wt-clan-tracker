@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const DISCORD_VERSION = '4.2.3';
+const DISCORD_VERSION = '4.2.4';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -36,10 +36,10 @@ const DISCORD = {
   STALE_H:       13,    // два пропущенных скана — Report показывает баннер
   NICK_MAX:      16,    // предельная длина ника War Thunder (правило Gaijin)
   // Системные хвосты ника: «#N» (Voltrix#5, Renamed#8567) и консольные
-  // «@psn» / «@live». Игрок их не вводит, на сервере пишет ник без них.
-  // Ник без хвоста по правилу сервера — связь; только внутри имени —
-  // подсказка офицеру (DISCORD_RANK.hint): вхождение ника без хвоста —
-  // слишком слабая улика, а такой ник в игре ещё и чужой аккаунт.
+  // «@psn» / «@live». Игрок их не вводит, на сервере пишет ник без них. Но
+  // ник без хвоста в игре — другой аккаунт, поэтому совпадение без хвоста,
+  // даже по правилу сервера, — только подсказка офицеру (DISCORD_RANK.hint).
+  // Связь — по нику целиком, с хвостом.
   NICK_TAIL:     /#\d+$|@(psn|live)$/i,
   // Окно кик-листа до полуночи границы: почасовой триггер GAS срабатывает
   // в любую минуту часа, «23:xx» может досчитать уже в чужом цикле.
@@ -59,7 +59,7 @@ const DISCORD = {
 // («Ник», «Ник (Имя)», «(Имя) Ник»); found — ник стоит внутри имени, но имя
 // не по правилу («-Nick_42- 野呂»): связь есть, статус mismatch, чтобы
 // ложное совпадение было видно, а не тихо; manual — связь офицера в листе D.
-// hint — внутри имени стоит ник без системного хвоста: связи нет, строка D
+// hint — имя указывает на ник без системного хвоста: связи нет, строка D
 // готова для офицера, в admin-chat — сообщение (discordPostHints_).
 const DISCORD_RANK = { hint: 1, found: 2, rule: 3, manual: 4 };
 
@@ -629,8 +629,8 @@ function discordPostHints_(res) {
   if (!res.hints.length) return;
   const col = function (i) { return String.fromCharCode(65 + i); };
   const lines = ['💡 **Discord: похоже на игрока полка — решает офицер**',
-    'В имени на сервере стоит ник без системного хвоста (#N, @psn, @live), но не по правилу ' +
-    '«Ник (Имя)» — сам не связываю. Строка в листе D готова:'];
+    'Имя на сервере совпадает с ником без системного хвоста (#N, @psn, @live). В игре это ' +
+    'другой ник, поэтому сам не связываю. Строка в листе D готова:'];
   res.hints.forEach(function (h) {
     lines.push('• строка ' + h.row + ': «' + discordMd_(h.name) + '» (@' + discordMd_(h.username) + ') → `' + h.nick + '`');
   });
@@ -820,9 +820,14 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
       if (r[DC.LINK] === 'auto') { r[DC.LINK] = ''; r[DC.NICK] = ''; r[DC.WT_UID] = ''; }
       return;
     }
+    const e = ev[i] = discordEvidence_(r[DC.NAME], index);
+    // Связь по нику без хвоста (4.2.1 для консольных, 4.2.3) — назад в
+    // подсказку: иначе липкость держала бы её как по правилу.
+    if (r[DC.LINK] === 'auto' && cn && e.nick === cn && e.rank === DISCORD_RANK.hint) {
+      r[DC.LINK] = ''; r[DC.NICK] = ''; r[DC.WT_UID] = '';
+    }
     const held = r[DC.LINK] === 'auto' ? cn : '';
     if (held) holder[held] = i;
-    const e = ev[i] = discordEvidence_(r[DC.NAME], index);
     if (e.why) r[DC.NOTE] = e.why;
     if (e.nick && e.rank > DISCORD_RANK.hint) bid(e.nick, i, e.rank);
     else if (held) bid(held, i, DISCORD_RANK.rule);
@@ -971,20 +976,19 @@ function discordRosterIndex_(nicks) {
 }
 
 // Улика из имени участника: { nick, rank } | { why } | {}. Ранги
-// (DISCORD_RANK): rule — имя по правилу сервера (discordCandidates_), в том
-// числе ник без системного хвоста; found — ник стоит внутри имени
-// (discordFindNicks_); hint — внутри имени стоит ник без хвоста. Кто это —
-// решает сильнейшая улика; несколько ников на ней — спорно.
+// (DISCORD_RANK): rule — имя по правилу сервера (discordCandidates_),
+// found — ник стоит внутри имени (discordFindNicks_), hint — то же для ника
+// без системного хвоста. Кто это — решает сильнейшая улика; несколько ников
+// на ней — спорно.
 function discordEvidence_(name, index) {
   name = String(name || '');
   const rank = {};
   const put = function (nick, r) { if ((rank[nick] || 0) < r) rank[nick] = r; };
   const tail = index.tail || {};
-  // Ник без хвоста — только если такого ника целиком нет: «Tank» — это Tank,
-  // а не Tank#1.
   discordCandidates_(name).forEach(function (c) {
     const k = discordKey2_(c);
-    (index.byKey[k] || tail[k] || []).forEach(function (n) { put(n, DISCORD_RANK.rule); });
+    (index.byKey[k] || []).forEach(function (n) { put(n, DISCORD_RANK.rule); });
+    (tail[k] || []).forEach(function (n) { put(n, DISCORD_RANK.hint); });
   });
   discordFindNicks_(name, index).forEach(function (n) { put(n, DISCORD_RANK.found); });
   discordFindNicks_(name, { byKey: tail, cut: {} }).forEach(function (n) { put(n, DISCORD_RANK.hint); });
