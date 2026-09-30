@@ -14,11 +14,11 @@ const R = JSON.parse(require('vm').runInContext('JSON.stringify(DISCORD_RANK)', 
 // ── Улика из имени ───────────────────────────────────────────────
 const ROSTER = ['-Nick_42-', 'Grey', 'Grey Fox', 'Wolf_D', 'Hawk', 'Tank#1', 'Tank',
   'Nick_42', 'старый лис', 'Ёжик', 'Ежик', 'Red Moon1362@live', 'Ян',
-  'Longnick12345678', 'Owl', 'Owl@psn'];
+  'Longnick12345678', 'Owl', 'Owl@psn', 'Voltrix#5', 'Куки#3'];
 const index = p.call('discordRosterIndex_', ROSTER);
 const ev = name => p.call('discordEvidence_', name, index);
 
-const RULE = 'rule', FOUND = 'found', AMB = 'amb', NONE = 'none';
+const RULE = 'rule', FOUND = 'found', HINT = 'hint', AMB = 'amb', NONE = 'none';
 const CASES = [
   // имя в Discord              ник              улика
   ['Grey',                      'Grey',          RULE],
@@ -61,9 +61,18 @@ const CASES = [
   ['Red Moon1362',              'Red Moon1362@live', RULE],   // хвост платформы пишет система
   ['Red Moon1362 (Вася)',       'Red Moon1362@live', RULE],
   ['Red Moon1362@live',         'Red Moon1362@live', RULE],
-  ['Катя Red Moon1362',         'Red Moon1362@live', FOUND],
+  ['Катя Red Moon1362',         'Red Moon1362@live', HINT],   // без хвоста и не по правилу — офицеру
+  ['Voltrix',                   'Voltrix#5',     RULE],   // хвост «#N» пишет система
+  ['Voltrix (Саша)',            'Voltrix#5',     RULE],
+  ['куки',                      'Куки#3',        RULE],
+  ['Voltrix#5',                 'Voltrix#5',     RULE],
+  ['[14FLM] Voltrix',           'Voltrix#5',     RULE],   // часть в скобках — по правилу
+  ['Voltrix | Саша',            'Voltrix#5',     HINT],
+  ['Voltrix 野呂',              'Voltrix#5',     HINT],
+  ['Voltrix5',                  undefined,       NONE],
+  ['Voltrix#55',                undefined,       NONE],
   ['Red Moon13620',             undefined,       NONE],   // хвост не отменяет границу
-  ['Owl',                       undefined,       AMB],    // «Owl@psn» без хвоста = «Owl»
+  ['Owl',                       'Owl',           RULE],   // ник целиком бьёт «Owl@psn» без хвоста
   ['Longnick12345678',          'Longnick12345678', RULE],   // ник предельной длины (16)
   ['Longnick123456789 (Вася)',  'Longnick12345678', FOUND],  // обрезан при создании
   ['XLongnick12345678',         undefined,       NONE],   // слева граница нужна
@@ -77,7 +86,8 @@ const CASES = [
 console.log('\n== discordEvidence_');
 CASES.forEach(([name, nick, kind]) => {
   const e = ev(name);
-  const got = e.why ? AMB : !e.nick ? NONE : e.rank === R.rule ? RULE : e.rank === R.found ? FOUND : '?';
+  const got = e.why ? AMB : !e.nick ? NONE : e.rank === R.rule ? RULE : e.rank === R.found ? FOUND :
+              e.rank === R.hint ? HINT : '?';
   check(got === kind && e.nick === nick,
     `«${name}» → ${kind}${nick ? ' ' + nick : ''}; получено ${JSON.stringify(e)}`);
 });
@@ -86,8 +96,8 @@ CASES.forEach(([name, nick, kind]) => {
 const D = require('vm').runInContext('D_SCHEMA', p.ctx);
 const row = o => D.map(k => String(o[k] || ''));
 const member = (id, name) => ({ user: { id: id, username: 'u' + id }, nick: name, roles: [] });
-const RS = ['Grey', 'Hawk', 'Nick_42', 'NewNick'];
-const UID = { Grey: '101', Hawk: '102', Nick_42: '103', NewNick: '555' };
+const RS = ['Grey', 'Hawk', 'Nick_42', 'NewNick', 'Voltrix#5', 'Owl@psn'];
+const UID = { Grey: '101', Hawk: '102', Nick_42: '103', NewNick: '555', 'Voltrix#5': '113646165', 'Owl@psn': '777' };
 const roster = {
   nicks: RS, inRoster: Object.fromEntries(RS.map(n => [n, true])),
   uidByNick: UID, nickByUid: Object.fromEntries(Object.entries(UID).map(([n, u]) => [u, n])),
@@ -173,6 +183,69 @@ console.log('\n== discordReconcile_');
     [member('16', 'Grey (Катя)')]);
   check(byId(res, '15').status === 'left' && byId(res, '16').nick === 'Grey' && byId(res, '16').status === 'ok',
     'ушедший — left, ник достаётся присутствующему');
+}
+
+{
+  // Ник без хвоста по правилу — связь сразу; только внутри имени — подсказка.
+  const res = reconcile([], [member('20', 'Voltrix (Саша)'), member('21', 'Катя Owl')]);
+  const v = byId(res, '20'), o = byId(res, '21');
+  check(v && v.link === 'auto' && v.nick === 'Voltrix#5' && v.status === 'ok' && v.uid === '113646165',
+    'Voltrix (Саша) → связь auto, ok: ' + JSON.stringify(v));
+  check(o && o.status === 'hint' && o.nick === 'Owl@psn' && o.link === '' && o.uid === '' && /manual/.test(o.note),
+    'Катя Owl → hint, ник готов, link пуст: ' + JSON.stringify(o));
+  check(res.hints.length === 1 && res.hints[0].row === 3 && res.hints[0].nick === 'Owl@psn',
+    'одна подсказка, строка листа 3: ' + JSON.stringify(res.hints));
+  const again = p.call('discordReconcile_', res.rows, [member('20', 'Voltrix (Саша)'), member('21', 'Катя Owl')], {},
+    roster, new Date('2026-09-28T13:00:00Z'));
+  check(!again.hints.length && byId(again, '21').status === 'hint', 'следующий скан: hint держится, повтора нет');
+}
+{
+  // Офицер принял: manual при готовом нике → связь; отказал: manual и пустой nick.
+  const res = reconcile([], [member('22', 'Voltrix | Саша'), member('23', 'Owl 🔥')]);
+  check(byId(res, '22').status === 'hint' && byId(res, '23').status === 'hint' && res.hints.length === 2,
+    'две подсказки');
+  const acc = res.rows.map(r => r.slice());
+  acc[0][D.indexOf('link')] = 'manual';
+  acc[1][D.indexOf('link')] = 'manual'; acc[1][D.indexOf('nick')] = '';
+  const r2 = p.call('discordReconcile_', acc, [member('22', 'Voltrix | Саша'), member('23', 'Owl 🔥')], {}, roster,
+    new Date('2026-09-28T14:00:00Z'));
+  const a = byId(r2, '22'), n = byId(r2, '23');
+  check(a.link === 'manual' && a.nick === 'Voltrix#5' && a.status === 'mismatch' && a.uid === '113646165' &&
+    /не по правилу/.test(a.note), 'принято → manual с UID, ⚠️ имя не по правилу: ' + JSON.stringify(a));
+  check(n.status === 'none' && n.nick === '' && !r2.hints.length, 'отказ → none, подсказок нет: ' + JSON.stringify(n));
+}
+{
+  // Ник уже связан — подсказки нет; ник ушёл из ростера — hint снимается.
+  const res = reconcile([], [member('24', 'Voltrix#5'), member('25', 'Катя Voltrix')]);
+  check(byId(res, '24').status === 'ok' && byId(res, '25').status === 'none' && !res.hints.length,
+    'Voltrix#5 связан, «Катя Voltrix» без подсказки');
+  const prev = reconcile([], [member('26', 'Катя Voltrix')]);
+  const gone = p.call('discordReconcile_', prev.rows, [member('26', 'Катя Voltrix')], {},
+    Object.assign({}, roster, { nicks: ['Grey'], inRoster: { Grey: true } }), new Date('2026-09-28T15:00:00Z'));
+  check(prev.rows[0][D.indexOf('status')] === 'hint' && gone.rows[0][D.indexOf('status')] === 'none' &&
+    gone.rows[0][D.indexOf('nick')] === '', 'ник ушёл из ростера → hint снят, ник очищен');
+}
+{
+  // Отправка не удалась — строки не остаются в hint, следующий скан предложит снова.
+  const vm = require('vm');
+  const out = JSON.parse(vm.runInContext(`(function () {
+    const sent = [], keep = discordSendChunks_, R = ${JSON.stringify(roster)};
+    const m = [{ user: { id: '30', username: 'volt' }, nick: 'Voltrix 野呂', roles: [] }];
+    discordSendChunks_ = function (lines) { sent.push(lines.join('\\n')); return { ok: false, reason: 'HTTP 429' }; };
+    const res = discordReconcile_([], m, {}, R, new Date('2026-09-28T12:00:00Z'));
+    discordPostHints_(res);
+    const failed = { status: res.rows[0][DC.STATUS], nick: res.rows[0][DC.NICK], counts: res.counts };
+    discordSendChunks_ = function (lines) { sent.push(lines.join('\\n')); return { ok: true }; };
+    const res2 = discordReconcile_(res.rows, m, {}, R, new Date('2026-09-28T13:00:00Z'));
+    discordPostHints_(res2);
+    discordSendChunks_ = keep;
+    return JSON.stringify({ failed: failed, hints2: res2.hints.length, status2: res2.rows[0][DC.STATUS], sent: sent });
+  })()`, p.ctx));
+  check(out.failed.status === 'none' && out.failed.nick === '' && !out.failed.counts.hint && out.failed.counts.none === 1,
+    'сбой отправки → none: ' + JSON.stringify(out.failed));
+  check(out.hints2 === 1 && out.status2 === 'hint' && out.sent.length === 2, 'следующий скан — подсказка снова и отправлена');
+  check(/строка 2: «Voltrix 野呂» \(@volt\) → `Voltrix#5`/.test(out.sent[1]) && /колонку J \(link\)/.test(out.sent[1]) &&
+    /очистите I \(nick\)/.test(out.sent[1]), 'текст: строка, ник, колонки J и I\n' + out.sent[1]);
 }
 
 // ── Ключ для Discord: удачный первым, не довёзший — в конец ─────

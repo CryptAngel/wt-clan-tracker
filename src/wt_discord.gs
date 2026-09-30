@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const DISCORD_VERSION = '4.2.2';
+const DISCORD_VERSION = '4.2.3';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -35,7 +35,12 @@ const DISCORD = {
   RELAY_PROP:    'DISCORD_RELAY',
   STALE_H:       13,    // два пропущенных скана — Report показывает баннер
   NICK_MAX:      16,    // предельная длина ника War Thunder (правило Gaijin)
-  PLATFORM_TAIL: /@(psn|live)$/i,   // системный хвост консольного ника
+  // Системные хвосты ника: «#N» (Voltrix#5, Renamed#8567) и консольные
+  // «@psn» / «@live». Игрок их не вводит, на сервере пишет ник без них.
+  // Ник без хвоста по правилу сервера — связь; только внутри имени —
+  // подсказка офицеру (DISCORD_RANK.hint): вхождение ника без хвоста —
+  // слишком слабая улика, а такой ник в игре ещё и чужой аккаунт.
+  NICK_TAIL:     /#\d+$|@(psn|live)$/i,
   // Окно кик-листа до полуночи границы: почасовой триггер GAS срабатывает
   // в любую минуту часа, «23:xx» может досчитать уже в чужом цикле.
   KICK_FROM_MIN: 180,
@@ -54,7 +59,9 @@ const DISCORD = {
 // («Ник», «Ник (Имя)», «(Имя) Ник»); found — ник стоит внутри имени, но имя
 // не по правилу («-Nick_42- 野呂»): связь есть, статус mismatch, чтобы
 // ложное совпадение было видно, а не тихо; manual — связь офицера в листе D.
-const DISCORD_RANK = { found: 2, rule: 3, manual: 4 };
+// hint — внутри имени стоит ник без системного хвоста: связи нет, строка D
+// готова для офицера, в admin-chat — сообщение (discordPostHints_).
+const DISCORD_RANK = { hint: 1, found: 2, rule: 3, manual: 4 };
 
 // Значок Discord как PNG 32×32 в base64, по одному на цвет: перекрасить
 // картинку в GAS нечем, графики в нём нет. Круг — цвет, знак — белый.
@@ -586,6 +593,7 @@ function discordScanCore_(ss, now) {
   const old    = discordReadRows_(sheet);
   const res    = discordReconcile_(old, members, roles, roster, now);
 
+  discordPostHints_(res);
   discordWriteRows_(sheet, old, res.rows);
   setConfig_(ss, DKEY.SCAN_AT, now.toISOString());
   setConfig_(ss, DKEY.MEMBERS, members.length);
@@ -614,6 +622,33 @@ function discordScanFailed_(ss, now, reason) {
   return { ok: false, reason: reason };
 }
 
+// Подсказки — в admin-chat всегда, без discord_notify_changes: это просьба
+// решить, а не лента событий. Не ушло — строки не остаются в hint, и
+// следующий скан предложит снова.
+function discordPostHints_(res) {
+  if (!res.hints.length) return;
+  const col = function (i) { return String.fromCharCode(65 + i); };
+  const lines = ['💡 **Discord: похоже на игрока полка — решает офицер**',
+    'В имени на сервере стоит ник без системного хвоста (#N, @psn, @live), но не по правилу ' +
+    '«Ник (Имя)» — сам не связываю. Строка в листе D готова:'];
+  res.hints.forEach(function (h) {
+    lines.push('• строка ' + h.row + ': «' + discordMd_(h.name) + '» (@' + discordMd_(h.username) + ') → `' + h.nick + '`');
+  });
+  lines.push('Это он — впишите `manual` в колонку ' + col(DC.LINK) + ' (link). Не он — `manual` и очистите ' +
+             col(DC.NICK) + ' (nick): больше не предложу.');
+  const sent = discordSendChunks_(lines);
+  if (sent.ok) return;
+  log_('discord: подсказки офицеру не отправлены — ' + sent.reason);
+  res.hints.forEach(function (h) {
+    const r = res.rows[h.i];
+    r[DC.STATUS] = 'none';
+    r[DC.NICK] = '';
+    r[DC.NOTE] = 'подсказка ' + h.nick + ' не отправлена, повтор при следующем скане';
+  });
+  res.counts.hint -= res.hints.length;
+  res.counts.none = (res.counts.none || 0) + res.hints.length;
+}
+
 function discordErrText_(r) {
   const dc = r.json && r.json.code ? '/' + r.json.code : '';
   return 'HTTP ' + r.code + dc + ' ' + String(r.text || '').slice(0, 120);
@@ -623,7 +658,8 @@ function discordScanSummary_(res) {
   const c = res.counts || {};
   return 'участников ' + res.members + '\n' +
     'связано ' + ((c.ok || 0) + (c.mismatch || 0)) + ' (имя не совпадает у ' + (c.mismatch || 0) + ')\n' +
-    'неоднозначно ' + (c.ambiguous || 0) + ', без пары ' + (c.none || 0) + '\n' +
+    'неоднозначно ' + (c.ambiguous || 0) + ', без пары ' + (c.none || 0) +
+    ', на решение офицеру ' + (c.hint || 0) + '\n' +
     'ушли ' + res.leftNow + ', вернулись ' + res.returned + ', новых ' + res.added + '\n' +
     'гостей и других игроков (в D не пишутся): ' + res.guests;
 }
@@ -711,12 +747,14 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
 
   const present = {};
   const events = [];
+  const hints = [];
   let added = 0, returned = 0, leftNow = 0, guests = 0;
   const guestNames = [];
 
   // 1. Поля участника: имя, роли, вход; новые строки; возвращения.
   //    Гости и игроки других игр в D не пишутся — только те, чьё имя
-  //    указывает на игрока клана (однозначно или спорно).
+  //    указывает на игрока клана (однозначно или спорно), в том числе
+  //    подсказкой офицеру (шаг 6).
   members.forEach(function (m) {
     const u = m.user || {};
     const id = String(u.id);
@@ -786,7 +824,7 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
     if (held) holder[held] = i;
     const e = ev[i] = discordEvidence_(r[DC.NAME], index);
     if (e.why) r[DC.NOTE] = e.why;
-    if (e.nick) bid(e.nick, i, e.rank);
+    if (e.nick && e.rank > DISCORD_RANK.hint) bid(e.nick, i, e.rank);
     else if (held) bid(held, i, DISCORD_RANK.rule);
   });
 
@@ -876,12 +914,28 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
       status = 'excluded';
     } else {
       status = String(r[DC.NOTE]).indexOf('претендуют') >= 0 ? 'ambiguous' : 'none';
+      // Подсказка, если ник ничей. Ник уже стоит в строке — офицеру остаётся
+      // вписать manual. Сообщение одно: пока строка в hint с тем же ником,
+      // повторов нет.
+      const e = ev[i] || {};
+      if (status === 'none' && e.rank === DISCORD_RANK.hint && winner[e.nick] === undefined) {
+        status = 'hint';
+        r[DC.NICK] = e.nick;
+        r[DC.NOTE] = 'похоже на ' + e.nick + ': это он — link = manual; не он — manual и пустой nick';
+        const o = oldRows[i];
+        if (!o || o[DC.STATUS] !== 'hint' || o[DC.NICK] !== e.nick) hints.push(i);
+      } else if (r[DC.STATUS] === 'hint') {
+        r[DC.NICK] = '';
+      }
     }
     r[DC.STATUS] = status;
     counts[status] = (counts[status] || 0) + 1;
   });
 
   return { rows: rows, events: events, counts: counts,
+           hints: hints.map(function (i) {
+             return { i: i, row: i + 2, name: rows[i][DC.NAME], username: rows[i][DC.USERNAME], nick: rows[i][DC.NICK] };
+           }),
            added: added, returned: returned, leftNow: leftNow, guests: guests, guestNames: guestNames };
 }
 
@@ -896,38 +950,44 @@ function discordHasRole_(rolesText, excl) {
 
 // Ростер по нормализованному ключу. Два ника с одним ключом — оба в списке:
 // имя, указывающее на такой ключ, спорно, а не молча отдано последнему.
+// Ключи ника предельной длины (DISCORD.NICK_MAX) — в cut: такой ник мог быть
+// обрезан при создании, и в имени он бывает началом более длинного.
 //
-// У ника бывает второй ключ — без платформенного хвоста: «X@psn» / «X@live»
-// дописывает система, в Discord люди пишут «X» (замер 28.09: бывший игрок
-// «…@psn» подписан на сервере без хвоста, из 12 консольных в ростере не был
-// связан ни один). Ключи ника предельной длины (DISCORD.NICK_MAX) — в cut:
-// такой ник мог быть обрезан, и в имени он бывает началом более длинного.
+// tail — ключи ников с системным хвостом (DISCORD.NICK_TAIL), но без него:
+// «Voltrix#5» → «voltrix». Замер 30.09: из 9 ников «#N» и 7 консольных в
+// ростере связан один — тот, кто подписан на сервере с хвостом.
 function discordRosterIndex_(nicks) {
-  const byKey = {}, cut = {};
-  const add = function (k, nick) {
-    if (k && (byKey[k] = byKey[k] || []).indexOf(nick) < 0) byKey[k].push(nick);
+  const byKey = {}, cut = {}, tail = {};
+  const add = function (map, k, nick) {
+    if (k && (map[k] = map[k] || []).indexOf(nick) < 0) map[k].push(nick);
   };
   nicks.forEach(function (nick) {
     const k = discordKey2_(nick);
-    add(k, nick);
-    add(discordKey2_(String(nick).replace(DISCORD.PLATFORM_TAIL, '')), nick);
+    add(byKey, k, nick);
     if (Array.from(String(nick)).length === DISCORD.NICK_MAX) cut[k] = true;
+    if (DISCORD.NICK_TAIL.test(nick)) add(tail, discordKey2_(String(nick).replace(DISCORD.NICK_TAIL, '')), nick);
   });
-  return { byKey: byKey, cut: cut };
+  return { byKey: byKey, cut: cut, tail: tail };
 }
 
 // Улика из имени участника: { nick, rank } | { why } | {}. Ранги
-// (DISCORD_RANK): rule — имя по правилу сервера (discordCandidates_),
-// found — ник стоит внутри имени (discordFindNicks_). Кто это — решает
-// сильнейшая улика; несколько ников на ней — спорно.
+// (DISCORD_RANK): rule — имя по правилу сервера (discordCandidates_), в том
+// числе ник без системного хвоста; found — ник стоит внутри имени
+// (discordFindNicks_); hint — внутри имени стоит ник без хвоста. Кто это —
+// решает сильнейшая улика; несколько ников на ней — спорно.
 function discordEvidence_(name, index) {
   name = String(name || '');
   const rank = {};
   const put = function (nick, r) { if ((rank[nick] || 0) < r) rank[nick] = r; };
+  const tail = index.tail || {};
+  // Ник без хвоста — только если такого ника целиком нет: «Tank» — это Tank,
+  // а не Tank#1.
   discordCandidates_(name).forEach(function (c) {
-    (index.byKey[discordKey2_(c)] || []).forEach(function (n) { put(n, DISCORD_RANK.rule); });
+    const k = discordKey2_(c);
+    (index.byKey[k] || tail[k] || []).forEach(function (n) { put(n, DISCORD_RANK.rule); });
   });
   discordFindNicks_(name, index).forEach(function (n) { put(n, DISCORD_RANK.found); });
+  discordFindNicks_(name, { byKey: tail, cut: {} }).forEach(function (n) { put(n, DISCORD_RANK.hint); });
   const nicks = Object.keys(rank);
   if (!nicks.length) return {};
   const top = Math.max.apply(null, nicks.map(function (n) { return rank[n]; }));
@@ -1479,6 +1539,9 @@ function dryRunDiscordMatch() {
   });
   discordLogSection_('Что изменит скан в листе D', changes);
   discordLogSection_('События', res.events);
+  discordLogSection_('Подсказки офицеру (скан отправит в admin-chat)', res.hints.map(function (h) {
+    return 'строка ' + h.row + ': ' + h.name + ' (@' + h.username + ')  →  ' + h.nick;
+  }));
   discordLogSection_('Имя не по правилу (mismatch)', res.rows.filter(function (r) {
     return r[DC.STATUS] === 'mismatch';
   }).map(function (r) { return r[DC.NAME] + '  ~  ' + r[DC.NICK] + '  — ' + r[DC.NOTE]; }));
