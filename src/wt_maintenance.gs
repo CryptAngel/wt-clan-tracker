@@ -104,7 +104,8 @@ function isInBoundaryKeepWindow_(tsStr, cycle) {
 //   quarantine: boolean     — цикл не трогать вообще
 //   flags:      Array<string>
 // }
-function classifyPlayerCycle_(rows, cycle, currentCycle, anchors) {
+// ratingFromMs — с какого момента хранятся смены рейтинга (maintRecentFromMs_).
+function classifyPlayerCycle_(rows, cycle, currentCycle, anchors, ratingFromMs) {
   const sorted = rows.slice().sort(function (a, b) {
     const ta = tsToStr_(a[SC.TS]), tb = tsToStr_(b[SC.TS]);
     return ta < tb ? -1 : (ta > tb ? 1 : 0);
@@ -188,6 +189,20 @@ function classifyPlayerCycle_(rows, cycle, currentCycle, anchors) {
     }
   }
 
+  // ── Смена рейтинга полковых: первая строка с новым значением ──
+  // Рейтинг на любой момент — последняя оставшаяся строка игрока не позже
+  // него, поэтому строка до смены, как у total, не нужна. Только за два
+  // сезона: дальше хватает опорных снимков.
+  let rated = 0;
+  if (ratingFromMs) {
+    const rating = function (i) { return parseInt(sorted[i][SC.RATING]) || 0; };
+    for (let i = 1; i < sorted.length; i++) {
+      if (keepIdx[i] || rating(i) === rating(i - 1)) continue;
+      const t = parseSnapTs_(sorted[i][SC.TS]);
+      if (t && t.getTime() >= ratingFromMs) { keepIdx[i] = true; rated++; }
+    }
+  }
+
   // ── Опорные снимки: целиком, по всем игрокам (см. snapshotAnchors_) ──
   let anchored = 0;
   if (anchors) {
@@ -199,17 +214,17 @@ function classifyPlayerCycle_(rows, cycle, currentCycle, anchors) {
   const keep = [];
   for (let i = 0; i < sorted.length; i++) if (keepIdx[i]) keep.push(sorted[i]);
 
-  return { keep: keep, quarantine: false, flags: flags, anchored: anchored };
+  return { keep: keep, quarantine: false, flags: flags, anchored: anchored, rated: rated };
 }
 
 
 // ───────────────────────────────────────────────────────────────
 //  2а. ОПОРНЫЕ СНИМКИ — полные срезы, которые сжатие не трогает
 // ───────────────────────────────────────────────────────────────
-// Сжатие смотрит только на total: строка остаётся, если он изменился.
-// Личный рейтинг полковых в это правило не входит, и снимок, где сдвинулся
-// один рейтинг, выбрасывается. А после свёртки сезона полковых (строки
-// ⚔️SqB Ratings удаляются) Snapshots — единственная история рейтингов.
+// Сжатие хранит строки игрока, где сменился total, а за два сезона — и где
+// сменился личный рейтинг полковых. Но это строки отдельных игроков, а не
+// срез полка. А после свёртки сезона полковых (строки ⚔️SqB Ratings
+// удаляются) Snapshots — единственная история рейтингов.
 //
 // Поэтому часть снимков сохраняется ЦЕЛИКОМ, по всем игрокам:
 //   • дневной срез — последний полный снимок перед вечерним окном. Он же
@@ -234,6 +249,12 @@ const MAINT_SLICE_FULL_SHARE = 0.8;   // полный — не меньше 80% 
 function maintSeasonStartMs_(ms) {
   const d = new Date(ms);
   return Date.UTC(d.getUTCFullYear(), Math.floor(d.getUTCMonth() / 2) * 2, 1);
+}
+
+// Начало прошлого сезона полковых: с него хранятся дневные срезы, итоги
+// окон и смены рейтинга.
+function maintRecentFromMs_(nowMs) {
+  return maintSeasonStartMs_(maintSeasonStartMs_(nowMs) - 86400000);
 }
 
 // Возвращает { tsKey: причина } для снимков, которые сохраняются целиком.
@@ -285,7 +306,7 @@ function snapshotAnchors_(data, nowMs) {
   }
 
   // Дневные срезы и итоги окон — за текущий и прошлый сезон.
-  const recentFrom = maintSeasonStartMs_(maintSeasonStartMs_(nowMs) - 86400000);
+  const recentFrom = maintRecentFromMs_(nowMs);
   const DAY = 86400000;
   for (let day = Math.floor(Math.max(firstMs, recentFrom) / DAY) * DAY; day <= lastMs; day += DAY) {
     const eveStart = day + windows.evening.startMin * 60000;
@@ -480,6 +501,7 @@ function dryRunMaintenanceV5() {
   purgeInfo.purge.forEach(function (n) { purgeSet[n] = true; });
 
   const anchors = snapshotAnchors_(data, Date.now());
+  const ratingFrom = maintRecentFromMs_(Date.now());
 
   // ── Группировка ──
   const groups = {};
@@ -493,7 +515,7 @@ function dryRunMaintenanceV5() {
   });
 
   // ── Классификация ──
-  let keptRows = 0, quarantined = 0, cyclesTotal = 0, anchoredRows = 0;
+  let keptRows = 0, quarantined = 0, cyclesTotal = 0, anchoredRows = 0, ratedRows = 0;
   const flagged = [];
   const byAge = {};
 
@@ -503,9 +525,10 @@ function dryRunMaintenanceV5() {
     const cycle = parseInt(key.split('\u0001')[1]);
     cyclesTotal++;
 
-    const res = classifyPlayerCycle_(rows, cycle, currentCycle, anchors);
+    const res = classifyPlayerCycle_(rows, cycle, currentCycle, anchors, ratingFrom);
     keptRows += res.keep.length;
     anchoredRows += res.anchored || 0;
+    ratedRows += res.rated || 0;
     if (res.quarantine) quarantined++;
 
     const age = currentCycle - cycle;
@@ -549,6 +572,7 @@ function dryRunMaintenanceV5() {
   Logger.log('  purge (ушедшие): ' + purgedRows + ' строк, ' + purgeInfo.purge.length + ' игроков');
   Logger.log('  из оставленных — опорных строк (срезы, итоги окон, сезон): ' + anchoredRows +
              ' в ' + Object.keys(anchors).length + ' снимках');
+  Logger.log('  из оставленных — по смене рейтинга полковых (с ' + fmtTs_(new Date(ratingFrom)) + '): ' + ratedRows);
   Logger.log('  ИТОГО: ' + data.length + ' → ' + keptRows + ' строк (' +
              Math.round(100 * keptRows / data.length) + '%)');
 
@@ -583,6 +607,7 @@ function dryRunMaintenanceV5() {
     snapWas: data.length, snapNow: keptRows,
     alogWas: alogTotal, alogPurge: alogPurge,
     anchoredRows: anchoredRows, anchorSnaps: Object.keys(anchors).length, house: house,
+    ratedRows: ratedRows,
     elapsed: Date.now() - t0,
   });
 
@@ -655,6 +680,9 @@ function writeMaintenanceReport_(ss, r) {
   if (r.anchoredRows !== undefined) {
     rows.push(['из них опорные (срезы, итоги окон, сезон)', r.anchorSnaps + ' снимков', '', r.anchoredRows]);
   }
+  if (r.ratedRows !== undefined) {
+    rows.push(['из них по смене рейтинга полковых', 'два сезона', '', r.ratedRows]);
+  }
   rows.push(['', '', '', '']);
   rows.push(['ACTIVITY LOG', '', r.alogWas, r.alogWas - r.alogPurge]);
   rows.push(['', '', '', '']);
@@ -721,6 +749,7 @@ function runMaintenanceV5() {
 
     const data = snapSh.getRange(2, 1, lr - 1, SC_COLS).getValues();
     const anchors = snapshotAnchors_(data, Date.now());
+    const ratingFrom = maintRecentFromMs_(Date.now());
 
     const groups = {};
     const order = [];
@@ -748,7 +777,7 @@ function runMaintenanceV5() {
       }
       const key = order[i];
       const cycle = parseInt(key.split('\u0001')[1]);
-      const res = classifyPlayerCycle_(groups[key], cycle, currentCycle, anchors);
+      const res = classifyPlayerCycle_(groups[key], cycle, currentCycle, anchors, ratingFrom);
       if (res.quarantine) {
         res.keep.forEach(function (r) { kept.push(r); });
         quarantine.push({ key: key, flags: res.flags.join('; '), rows: res.keep.length });
