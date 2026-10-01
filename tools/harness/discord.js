@@ -291,6 +291,35 @@ console.log('\n== discordReconcile_');
     'улика про кредиты жжёт именно #5: ' + r.calls.join());
 }
 
+console.log('\n== discordHookSend_: свойство или адрес, правка, файл, 1015');
+{
+  const vm = require('vm');
+  const calls = [];
+  let answer = () => ({ code: 200, text: '{"id":"55"}' });
+  const fetch0 = p.ctx.UrlFetchApp;
+  p.ctx.UrlFetchApp = { fetch(url, o) {
+    calls.push({ url, method: o.method, multi: typeof o.payload === 'object',
+                 body: JSON.parse(typeof o.payload === 'object' ? o.payload.payload_json : o.payload) });
+    const a = answer(); return { getResponseCode: () => a.code, getContentText: () => a.text };
+  } };
+  const send = (hook, opts) => JSON.parse(vm.runInContext(
+    `JSON.stringify(discordHookSend_(${JSON.stringify(hook)}, { embeds: [{ title: 't' }] }, ${JSON.stringify(opts || {})}))`, p.ctx));
+  vm.runInContext(`PropertiesService.getScriptProperties().setProperty('HOOK_T', 'https://discord.test/h')`, p.ctx);
+  const a = send('HOOK_T');
+  const b = send('https://discord.test/direct', { msgId: '77' });
+  const c = send('HOOK_T', { file: { name: 'f.md', text: '# x', type: 'text/markdown' } });
+  const d = send('NO_SUCH_HOOK');
+  answer = () => ({ code: 429, text: 'error code: 1015' });
+  const e = send('HOOK_T');
+  p.ctx.UrlFetchApp = fetch0;
+  check(a.ok && a.id === '55' && calls[0].url === 'https://discord.test/h?wait=true' && calls[0].method === 'post' &&
+        JSON.stringify(calls[0].body.allowed_mentions) === '{"parse":[]}', 'по имени свойства — новое сообщение, без пингов');
+  check(b.ok && calls[1].url === 'https://discord.test/direct/messages/77' && calls[1].method === 'patch', 'по адресу — правка сообщения');
+  check(c.ok && calls[2].multi && calls[2].body.attachments[0].filename === 'f.md', 'файл — multipart с вложением');
+  check(!d.ok && d.fatal && /нет NO_SUCH_HOOK/.test(d.reason), 'нет свойства — отказ без запроса');
+  check(!e.ok && e.retry && calls.length === 4, '1015 — retry сразу, без повторов в этом выполнении');
+}
+
 const bad = p.gas.state.logs.filter(l => /is not defined|ReferenceError|TypeError/.test(l));
 check(!bad.length, 'журнал без ошибок ' + bad.join(' | '));
 console.log('\n' + (failed ? 'ПРОВАЛОВ: ' + failed : 'ВСЕ ПРОВЕРКИ ПРОШЛИ'));

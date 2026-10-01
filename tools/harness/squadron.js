@@ -120,6 +120,31 @@ check(JSON.stringify(run(`sqbBattlesSheet_(T.ss).getDataRange().getValues()`)) =
 const dlog = p.gas.state.logs.join('\n');
 check(/Ghost · id -1/.test(dlog) && /Sys · id -6/.test(dlog), 'соперники Ghost (-1) и Sys (-6) найдены');
 
+console.log('\n== отчёт дня: выключатель sqb_daily_report');
+const dr = JSON.parse(run(`(function () {
+  const ss = T.ss, sent = [];
+  sqbEnsureConfig_(ss);
+  const def = getConfig_(ss, SQB.DAILY_REPORT);
+  const keep = [sqbSendEmbed_, sqbDayData_, sqbDailyEmbed_, sqbSeasonBattles_];
+  let keys = [];
+  sqbSeasonBattles_ = function () { return keys.map(function (k) { return { day: { key: k, window: 'evening' } }; }); };
+  sqbDayData_ = function (ss, k) { return { key: k, label: k, n: 1 }; };
+  sqbDailyEmbed_ = function (d) { return { title: d.label }; };
+  sqbSendEmbed_ = function (e) { sent.push(e.title); return { ok: true, id: 'x', hook: 'DISCORD_KICK_WEBHOOK' }; };
+  setConfig_(ss, SQB.DAILY_REPORT, 'FALSE');
+  keys = ['2026-10-01|evening'];
+  const off = sqbMaybePostDaily_(ss, new Date(), '2026-10-01|evening');
+  const postedOff = getConfig_(ss, SQB.DAILY_POSTED);
+  setConfig_(ss, SQB.DAILY_REPORT, 'TRUE');
+  keys = ['2026-10-01|evening', '2026-10-02|evening'];
+  const on = sqbMaybePostDaily_(ss, new Date(), '2026-10-02|evening');
+  sqbSendEmbed_ = keep[0]; sqbDayData_ = keep[1]; sqbDailyEmbed_ = keep[2]; sqbSeasonBattles_ = keep[3];
+  return JSON.stringify({ def: def, off: off.ok, postedOff: postedOff, on: on.ok, sent: sent });
+})()`));
+check(dr.def === 'TRUE', 'строка sqb_daily_report появляется со значением TRUE: ' + dr.def);
+check(dr.off && dr.postedOff === '2026-10-01|evening' && dr.on && JSON.stringify(dr.sent) === '["2026-10-02|evening"]',
+      'выключен — день отмечен и не отправлен; включили — уходит только новый: ' + JSON.stringify(dr));
+
 const bad = p.gas.state.logs.filter(l => /is not defined|ReferenceError|TypeError/.test(l));
 check(!bad.length, 'журнал без ошибок ' + bad.join(' | '));
 if (process.env.DUMP) console.log(p.gas.state.logs.join('\n'));

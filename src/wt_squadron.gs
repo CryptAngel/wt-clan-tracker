@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const SQUADRON_VERSION = '4.12.3';
+const SQUADRON_VERSION = '4.12.4';
 
 const SQB = {
   SHEET:        '⚔️SqB',
@@ -25,6 +25,7 @@ const SQB = {
   BR_SCHEDULE:  'sqb_br_schedule',
   DAILY_POSTED: 'sqb_daily_posted',
   DAILY_MSG:    'sqb_daily_msg',      // {key, id, n} последней карточки
+  DAILY_REPORT: 'sqb_daily_report',   // отчёт дня в Discord: FALSE — не слать
 
   // Script Properties
   PROP_RUNNING: 'SQB_SCAN_RUNNING',
@@ -296,6 +297,14 @@ function sqbEnsureConfig_(ss) {
     'Скан полковых раз в 30 мин: off | evening (17–01 МСК) | morning (04–10 МСК) | both']);
   if (getConfig_(ss, SQB.PROBE_BUDGET) === null) sh.appendRow([SQB.PROBE_BUDGET, SQB.PROBE_BUDGET_DEFAULT,
     'Платных проб профиля на опознание соперника в сутки (UTC); 0 — не пробовать']);
+  if (getConfig_(ss, SQB.DAILY_REPORT) === null) sh.appendRow([SQB.DAILY_REPORT, 'TRUE',
+    'Отчёт полковых за вечер в Discord; FALSE — не слать (его заменяет другой отчёт)']);
+}
+
+// Отчёт дня включён: нет строки или пусто — да; FALSE / 0 / off / нет / выкл — нет.
+function sqbDailyReportOn_(ss) {
+  const v = String(getConfig_(ss, SQB.DAILY_REPORT) || '').trim().toLowerCase();
+  return ['false', '0', 'off', 'нет', 'выкл'].indexOf(v) < 0;
 }
 
 
@@ -2260,6 +2269,13 @@ function sqbMaybePostDaily_(ss, now, onlyKey, footer) {
     if (k === onlyKey) return true;
     return end <= now.getTime() && now.getTime() - end < 86400000;
   }).sort(function (a, b) { return sqbDayEndMs_(a) - sqbDayEndMs_(b); });
+  // Отчёт выключен — дни отмечаются отправленными: включат снова — не
+  // придёт пачка старых.
+  if (due.length && !sqbDailyReportOn_(ss)) {
+    setConfig_(ss, SQB.DAILY_POSTED, due[due.length - 1]);
+    log_('squadron: отчёт дня выключен (' + SQB.DAILY_REPORT + ') — ' + due.join(', ') + ' не отправлены');
+    return { ok: true };
+  }
   for (let i = 0; i < due.length; i++) {
     const d = sqbDayData_(ss, due[i]);
     if (!d) continue;

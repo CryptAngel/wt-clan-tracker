@@ -5,7 +5,7 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const DISCORD_VERSION = '4.2.4';
+const DISCORD_VERSION = '4.2.5';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -1314,6 +1314,48 @@ function discordWebhookEdit_(messageId, body, hookKey) {
   } catch (e) {
     return { ok: false, reason: String(e) };
   }
+}
+
+// Общая отправка вебхуком для модулей: hook — имя свойства с адресом или сам
+// адрес https://. opts.msgId — переписать это сообщение; opts.file —
+// { name, text, type } вложением (multipart). allowed_mentions — как везде.
+// 1015 (Cloudflare закрыл общий адрес Google) в этом выполнении не лечится:
+// возвращается retry — повторить следующим запуском, с другого адреса.
+// Возвращает { ok, id, retry, reason }.
+function discordHookSend_(hook, body, opts) {
+  opts = opts || {};
+  const url = /^https:\/\//.test(String(hook || '')) ? String(hook)
+    : PropertiesService.getScriptProperties().getProperty(hook || 'DISCORD_KICK_WEBHOOK');
+  if (!url) return { ok: false, fatal: true, reason: 'нет ' + (hook || 'DISCORD_KICK_WEBHOOK') };
+  body.allowed_mentions = { parse: [] };
+  const target = opts.msgId ? url + '/messages/' + opts.msgId : url + '?wait=true';
+  const req = { method: opts.msgId ? 'patch' : 'post', muteHttpExceptions: true };
+  if (opts.file) {
+    body.attachments = [{ id: 0, filename: opts.file.name }];
+    if (opts.msgId && body.content == null) body.content = '';   // правка: прежняя подпись иначе остаётся
+    req.payload = { payload_json: JSON.stringify(body),
+                    'files[0]': Utilities.newBlob(opts.file.text, opts.file.type || 'text/plain', opts.file.name) };
+  } else {
+    req.contentType = 'application/json';
+    req.payload = JSON.stringify(body);
+  }
+  let code = 0, text = '';
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const resp = UrlFetchApp.fetch(target, req);
+      code = resp.getResponseCode(); text = resp.getContentText();
+    } catch (e) { code = 0; text = String(e); }
+    if (code >= 200 && code < 300) {
+      const m = discordTryJson_(text);
+      return { ok: true, id: (m && m.id) ? String(m.id) : (opts.msgId || '') };
+    }
+    if (code === 429 && /1015/.test(text)) return { ok: false, retry: true, reason: 'вебхук 429 / 1015 (Cloudflare)' };
+    if (code !== 429 && code !== 0) break;
+    const j = discordTryJson_(text);
+    Utilities.sleep(Math.min(j && j.retry_after ? Math.ceil(j.retry_after * 1000) + 250 : 1500 * (attempt + 1), 8000));
+  }
+  log_('discord: вебхук HTTP ' + code + ' ' + String(text).slice(0, 150));
+  return { ok: false, retry: code === 429 || code === 0, reason: 'вебхук HTTP ' + code + ' ' + String(text).slice(0, 100) };
 }
 
 // ── Статус ───────────────────────────────────────────────────────

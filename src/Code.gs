@@ -742,27 +742,7 @@ function runClanSnapshot(forcedCycle) {
     // stale with no visible error (previously all of this shared one try/catch
     // with the write itself).
     try {
-      // Roster diff (after write — matches original indexing) feeds BOTH
-      // Alumni detection AND rename-candidate detection (Block 4.1) from a
-      // single snapshot read instead of two.
-      const diff = diffRoster_(ss, currentNicks);
-      applyInClanRenames_(ss, diff, members);
-      detectAlumni_(ss, diff.departed, diff.prevTs, now);
-
-      if (diff.departed.length && diff.arrived.length) {
-        const departedNicks = diff.departed.map(r => r[SC.NICK]);
-        const candidates = detectRenameCandidates_(departedNicks, diff.arrived);
-        if (candidates.length) recordRenameCandidates_(ss, candidates);
-      }
-
-      // Signal 1: update last_seen for players whose total_activity changed
-      updateLastSeenFromTotal_(ss, members, now);
-
-      // Новичок получает строку Activity Log СЕЙЧАС, а не через цикл, когда
-      // дойдёт профиль-скан. Без строки его не видит ни движок очков, ни
-      // проход по реплеям: последний читает бои и молча их выбрасывает,
-      // потому что писать некуда.
-      ensureActivityLogRows_(ss, currentNicks);
+      snapshotRosterEffects_(ss, members, now);
 
       // Пересчёт очков прямо здесь, а не раз в сутки руками. Report он
       // пересобирает сам, поэтому отдельный rebuildReport_ не нужен — иначе
@@ -791,6 +771,97 @@ function runClanSnapshot(forcedCycle) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// Последствия нового снимка для состава: уходы, переименования, last_seen,
+// строки Activity Log новичков. Общие для полного и лёгкого снимка.
+function snapshotRosterEffects_(ss, members, now) {
+  const currentNicks = members.map(m => m.nick);
+  // Roster diff (after write — matches original indexing) feeds BOTH
+  // Alumni detection AND rename-candidate detection (Block 4.1) from a
+  // single snapshot read instead of two.
+  const diff = diffRoster_(ss, currentNicks);
+  applyInClanRenames_(ss, diff, members);
+  detectAlumni_(ss, diff.departed, diff.prevTs, now);
+
+  if (diff.departed.length && diff.arrived.length) {
+    const departedNicks = diff.departed.map(r => r[SC.NICK]);
+    const candidates = detectRenameCandidates_(departedNicks, diff.arrived);
+    if (candidates.length) recordRenameCandidates_(ss, candidates);
+  }
+
+  // Signal 1: update last_seen for players whose total_activity changed
+  updateLastSeenFromTotal_(ss, members, now);
+
+  // Новичок получает строку Activity Log СЕЙЧАС, а не через цикл, когда
+  // дойдёт профиль-скан. Без строки его не видит ни движок очков, ни
+  // проход по реплеям: последний читает бои и молча их выбрасывает,
+  // потому что писать некуда.
+  ensureActivityLogRows_(ss, currentNicks);
+}
+
+// Лёгкий снимок — для частого чтения рейтингов модулями (во время
+// полковых). Та же запись в Snapshots и те же последствия для состава, но
+// без пересчёта очков: пересчёт перестраивает Points Review и стирает
+// набранный, но не применённый manual_input, а раз в 10 минут вечером это
+// недопустимо. Очки и Report подхватит следующий обычный снимок.
+// Замок короткий: занят — пропуск, модуль спросит в следующий раз.
+// Снимок, где не изменилось ничего (состав, total, рейтинги), не пишется.
+// Возвращает { ok, written, ts, ratings: {ник: рейтинг}, clanRating, reason }.
+function runClanSnapshotLight_() {
+  const now = new Date();
+  // Окно задержки страницы Gaijin после границы цикла: до-вычитательный total.
+  if (now.getUTCHours() * 60 + now.getUTCMinutes() < 30 && isCycleBoundaryDay_(now)) {
+    return { ok: false, reason: 'окно задержки после границы цикла' };
+  }
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return { ok: false, reason: 'замок занят' };
+  try {
+    const members = fetchClanPage_();
+    if (!validateMembers_(members)) return { ok: false, reason: 'страница полка не прочитана' };
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const ratings = {};
+    members.forEach(m => { ratings[m.nick] = parseInt(m.clanRating) || 0; });
+    const clanRating = (typeof CLAN_PAGE_META_ !== 'undefined' && CLAN_PAGE_META_) ? CLAN_PAGE_META_.rating : null;
+    const out = { ok: true, written: false, ts: now, ratings: ratings, clanRating: clanRating };
+
+    if (snapshotUnchanged_(ss, members)) return out;
+    writeToSnapshots_(ss, members, now);
+    out.written = true;
+    wtModules_().forEach(function (m) {
+      if (!m.onSnapshot) return;
+      try { m.onSnapshot(ss); } catch (e) { log_(m.name + '.onSnapshot: ' + e); }
+    });
+    try { snapshotRosterEffects_(ss, members, now); }
+    catch (e) { log_('runClanSnapshotLight_: снимок записан, но разбор состава упал: ' + e); }
+    log_('runClanSnapshotLight_: ' + members.length + ' members, без пересчёта очков');
+    return out;
+  } catch (e) {
+    log_('runClanSnapshotLight_ ERROR: ' + e);
+    return { ok: false, reason: String(e).slice(0, 120) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Тот же состав с теми же total и рейтингами, что в последнем снимке.
+// Последний снимок — в конце листа (хронологический порядок — инвариант),
+// поэтому читается только хвост.
+function snapshotUnchanged_(ss, members) {
+  const sh = ss.getSheetByName(SHEETS.SNAPSHOTS);
+  const lr = sh.getLastRow();
+  if (lr <= 1) return false;
+  const n = Math.min(lr - 1, members.length + 50);
+  const tail = sh.getRange(lr - n + 1, 1, n, SC_COLS).getValues();
+  const lastTs = tsToStr_(tail[tail.length - 1][SC.TS]);
+  const last = {};
+  tail.forEach(r => { if (tsToStr_(r[SC.TS]) === lastTs) last[r[SC.NICK]] = r; });
+  if (Object.keys(last).length !== members.length) return false;
+  return members.every(m => {
+    const r = last[m.nick];
+    return r && String(r[SC.TOTAL]) === String(m.totalActivity) &&
+      (parseInt(r[SC.RATING]) || 0) === (parseInt(m.clanRating) || 0);
+  });
 }
 
 /**
