@@ -1680,7 +1680,7 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
 //
 // Значения взяты из живого ответа API (лист 🧪 Replay Test). Поле gameMode
 // приходит строкой в нижнем регистре. Подтверждены все три: 'arcade' и
-// 'realistic' — 13.09.2026, 'simulation' — 14.09.2026 на Mr_soapp.
+// 'realistic' — 13.09.2026, 'simulation' — 14.09.2026 на живом ответе.
 // 'simulator' оставлен как допустимый синоним: он ничего не стоит, а если
 // Gaijin когда-нибудь переименует режим обратно, разрез не осыпется молча.
 function classifyBattleMode_(item) {
@@ -1852,7 +1852,7 @@ function rememberUid_(nick, uid) {
   // ── Type B rename detection ───────────────────────────────────────────────
   // Check Alumni for this UID under a DIFFERENT nick within the last 40 cycles.
   // NOT gated on isNew — covers the case where the UID was captured before v3
-  // was deployed (SpawnUROPPantsir-class bug: UID already in map, isNew=false).
+  // was deployed (known bug class: UID already in map, isNew=false).
   // De-duplication via isRenameCandidatePending_() prevents duplicate rows on
   // every replay-refresh cycle.
   try {

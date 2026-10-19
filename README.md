@@ -8,7 +8,7 @@ many activity points each member earned in every 3-day cycle, and turns that
 into a report officers can act on: who carries the squadron, who has gone
 quiet, and who is a kick candidate.
 
-> Version 4.2.0. The in-sheet UI and the documentation in [`docs/`](docs/)
+> Version 4.2.4. The in-sheet UI and the documentation in [`docs/`](docs/)
 > are in Russian; code comments are mostly Russian.
 
 <!-- Screenshot: 📊 Report — main table with K.eff, battles, sparkline -->

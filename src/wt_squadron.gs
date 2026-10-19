@@ -5,7 +5,12 @@
 // ═══════════════════════════════════════════════════════════════
 
 // Версия модуля: растёт при каждой правке этого файла.
-const SQUADRON_VERSION = '4.12.4';
+const SQUADRON_VERSION = '4.12.5';
+
+// Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
+// по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
+// последнему снимку, то есть вписывать ничего не обязательно.
+const RATING_TRACK_NICKS = [];
 
 const SQB = {
   SHEET:        '⚔️SqB',
@@ -48,7 +53,7 @@ const SQB = {
   PROBES_PER_TEAM:  3,
   PROBE_NEG_DAYS:   7,       // ник без полка или с упавшим профилем не пробуем неделю
   PROBE_MIN_LEFT_MS: 150000, // проба может висеть минутами: Firecrawl 500 на
-                             // TechnoFalcon 19.09 пришёл через 146 с
+                             // профиле соперника 19.09 пришёл через 146 с
   ROSTER_FRESH_H:   12,      // вердикт — только по ростеру не старше этого
   ID_MAX_AGE_H:     12,      // тик опознаёт бои не старше этого
   CLAN_KEEP_DAYS:   120,     // полк без встреч два сезона уходит из кэша
@@ -869,7 +874,7 @@ function sqbParseJson_(s) {
 const SQB_CLAN_URL = 'https://warthunder.com/en/community/claninfo/';
 
 // Тег по правилам игры — 1–5 латинских букв и цифр; всё остальное —
-// оформление, которое полк меняет по желанию (┾iZG0Y┿, -liq-, [14FLM]).
+// оформление, которое полк меняет по желанию (┾ABCD┿, -123-, [14FLM]).
 function sqbTagCore_(raw) {
   const core = String(raw || '').replace(/[^A-Za-z0-9]/g, '');
   return core || String(raw || '');
@@ -2136,7 +2141,7 @@ function sqbDayData_(ss, dayKey) {
 
 // Ник для Discord: у связанных — упоминание (без пинга: allowed_mentions
 // пуст у вебхука), ник — всегда, в обратных кавычках, чтобы подчёркивания
-// (_Hagen_) не ломали разметку.
+// в нике не ломали разметку.
 function sqbWho_(ss, nick) {
   const id = wtModuleOn_('discord') ? discordIdByNick_(ss, nick) : '';
   return (id ? '<@' + id + '> ' : '') + '`' + String(nick).replace(/`/g, 'ʹ') + '`';
@@ -2769,7 +2774,6 @@ function diagSqbPhantoms() {
 
 /** Замер модели рейтинга по Snapshots: сезонный сброс, выгорание, формула полка. */
 function diagRatingModel() {
-  const TRACK = ['YBunnywrote', 'Lex_L', 'PersonalJesus44'];
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const rows = sh.getRange(2, 1, sh.getLastRow() - 1, SC_COLS).getValues();
@@ -2863,6 +2867,8 @@ function diagRatingModel() {
 
   // ── 4. динамика по игрокам ──
   Logger.log('\n4. ДИНАМИКА — только точки, где рейтинг менялся');
+  const TRACK = RATING_TRACK_NICKS.length ? RATING_TRACK_NICKS
+    : Object.keys(last).sort(function (a, b) { return last[b] - last[a]; }).slice(0, 3);
   TRACK.forEach(function (n) {
     const line = [];
     let prev = null, absent = 0;

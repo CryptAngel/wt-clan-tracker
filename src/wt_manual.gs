@@ -15,15 +15,27 @@
 // имеет собственный флаг подтверждения, часть — нет: смотреть описание
 // каждой перед запуском.
 // ═══════════════════════════════════════════════════════════════
+// Параметры инструментов. В публичной копии пусты — впиши своё перед запуском;
+// если пусто, инструмент пишет об этом в лог и ничего не делает.
+//   GAME_REFS    — эталоны из окна «Активность — ник» в игре, формат
+//                  { 'ник': { цикл: очки, ... }, ... }; нужен только
+//                  verifyAgainstGameRefs. Награда датируется концом цикла.
+//   MANUAL_NICKS — ники для инструментов, которые смотрят нескольких игроков.
+//   MANUAL_NICK  — ник для инструментов, которые смотрят одного игрока.
+// manuallyCreditCycles и insertManualSnapshotRows хранят ник и данные у себя
+// в теле: там стоит пример, его нужно заменить.
+const GAME_REFS    = {};
+const MANUAL_NICKS = [];
+const MANUAL_NICK  = '';
 // ╔══════════════════════════════════════════════════════════════╗
 // ║  1. ДИАГНОСТИКА — ТОЛЬКО ЧИТАЕТ                              ║
 // ╚══════════════════════════════════════════════════════════════╝
 // Запускать можно в любой момент: ни одна не пишет в таблицу.
 // Сверка кэша points_by_cycle с историей наград из игры.
 //
-// Эталоны собраны вручную из окна «Активность — ник» и лежат в
-// references.md; здесь их машиночитаемая копия. Обновлять обе разом,
-// иначе сверка начнёт врать в ту сторону, которую труднее заметить.
+// Эталоны собираются вручную из окна «Активность — ник» и кладутся в
+// GAME_REFS в начале файла. Копия вне таблицы устаревает: обновлять обе
+// разом, иначе сверка начнёт врать в ту сторону, которую труднее заметить.
 //
 // Сравниваются только циклы ВНУТРИ окна: кэш обрезан POINTS_HISTORY_CYCLES,
 // и отсутствие старого цикла — не расхождение, а устройство хранения.
@@ -31,48 +43,10 @@
 // проведённое в total отсутствует по построению (knowledge.md §8, п. 1), и в
 // игровой истории наград его тоже нет.
 function verifyAgainstGameRefs() {
-  const GAME_REFS = {
-    '_Hagen_': {20:360, 21:360, 22:360},
-    'Bisma': {25:360, 26:360, 27:360, 28:360, 29:360, 30:360, 31:360},
-    'Angry_D': {20:357, 22:250, 23:360, 25:355, 26:180, 27:360, 28:360, 29:191, 30:360},
-    'BulBich': {25:360, 26:360, 27:132, 28:196, 29:360, 30:360},
-    'Changmen Shark': {20:360, 21:360, 22:360, 23:360, 24:360, 25:360, 26:360, 27:360},
-    'ChaosBoi420': {20:360, 21:360, 22:360, 23:360, 24:360, 25:360, 26:245, 28:292},
-    'f1lot': {21:360, 22:132, 23:360, 24:360, 25:360, 26:360, 27:75},
-    'Frunek#1': {21:162, 22:214, 23:160, 24:62, 25:76, 26:33, 27:32, 28:335, 29:151, 30:89},
-    'Gabby_Neko': {29:360},
-    'Good Kid': {20:360, 21:360, 22:360, 23:360, 24:360, 25:360, 26:268, 27:360, 28:156, 29:360},
-    'GOONMASTER47': {28:360, 29:360},
-    'grantas117': {20:360, 21:360, 22:360, 23:360, 24:336, 25:66, 26:360, 27:360},
-    'irani-sina': {15:360, 16:271, 17:284, 18:360, 19:48, 20:360, 21:9, 22:360, 23:360, 24:360, 25:360, 26:63, 27:157, 28:360},
-    'KasKuBii': {21:360, 22:360, 23:360, 24:360, 25:360, 26:221, 27:44, 28:35, 29:360, 30:360, 31:360},
-    'Khamyak#1': {23:152, 24:360, 25:360, 26:341, 27:360, 28:360, 29:360, 30:185, 31:360},
-    'Kupyme': {24:218, 25:360, 26:360, 27:360, 28:360, 29:360, 30:360, 31:360},
-    'L-Get-Gaijined': {21:117, 22:170, 23:360, 24:183, 25:203, 26:251, 27:360, 28:360, 29:360, 30:283, 31:85},
-    'Leshiii': {21:360, 22:360, 23:360, 24:360, 25:360, 26:360, 27:173, 28:360, 29:360, 30:360},
-    'leowpold': {22:360, 23:360, 24:360, 25:360, 26:360, 27:360, 28:360, 29:360, 30:360, 31:100},
-    'Lex_L': {21:360, 22:360, 23:360, 24:360, 25:360, 26:360, 27:360, 28:360, 29:360, 30:360, 31:360},
-    'Lichman_SW': {23:360, 24:360, 25:346, 26:270, 27:360, 28:360, 29:360, 30:360, 31:360},
-    'Lokebibo': {11:53, 15:360, 16:244, 17:87, 19:260, 20:53, 21:218},
-    'mahdialamad516': {11:199, 12:77, 13:360, 14:72, 15:69, 17:117, 18:337, 19:49, 20:360},
-    'McLocura': {26:360, 27:360, 28:360},
-    'OracleBull': {24:187, 25:360, 26:360, 27:360, 28:360, 29:360, 30:360, 31:360},
-    'ozols81': {20:221, 21:360, 22:360, 23:360, 24:360, 25:360, 26:360, 28:57, 29:136},
-    'py_95': {20:360, 21:360, 22:360, 23:302, 24:295, 25:360, 26:360, 27:360, 28:360, 29:86, 30:360},
-    'RolePlayGame': {20:360, 21:360, 22:193, 23:360, 24:249, 25:360, 26:167, 27:191, 28:281, 29:360, 30:360},
-    'Rovando': {18:360, 19:360, 20:290, 21:278, 22:175, 23:173, 24:275, 25:186, 26:84, 27:360},
-    'Salvatore Leone': {21:52, 22:88, 23:257, 24:360, 25:360, 26:225, 27:57, 28:118, 29:105, 30:108, 31:328},
-    'SergeyBog9': {14:84, 15:360, 16:360, 18:360, 19:360, 20:360, 21:159, 22:30, 23:360},
-    'StormCrow_': {21:360, 22:360, 23:360, 25:360, 26:360, 27:360, 28:360, 29:360, 30:360, 31:360},
-    'THANKIST1111__TT': {11:191, 12:360, 13:219, 14:189, 15:224, 16:106, 17:360, 18:200, 19:236, 20:159, 21:56, 22:360, 23:336, 24:27, 25:105, 26:360, 27:360, 28:360, 29:101, 30:268},
-    'TheR3DBaroN': {21:360, 22:194, 23:157, 24:341, 25:154, 26:166},
-    'YBunnywrote': {21:360, 22:360, 23:360, 24:360, 25:360, 26:360, 27:360, 28:360, 29:360, 30:360, 31:360},
-    'полевая кухня': {21:138, 22:125, 23:275, 24:74, 25:24, 26:150, 27:360, 28:360, 29:360, 30:360},
-    'Р0вный PUльс': {28:315, 29:360, 30:337},
-    'Рыбак_сталин': {21:360, 22:360, 23:360, 24:289, 25:280, 26:313, 27:107, 28:62, 29:137, 30:233},
-    'УБИЙЦА ДЕРИВАЦИЙ': {21:360, 22:305, 23:360, 24:151, 25:261, 26:26, 27:360, 28:114},
-    '先有中系后有天不玩中系是汗见': {18:360, 19:360, 20:360, 21:360, 22:360, 23:360, 24:89, 25:360, 26:360, 27:1},
-  };
+  if (!Object.keys(GAME_REFS).length) {
+    Logger.log('GAME_REFS пуст — впиши эталоны в начале wt_manual.gs.');
+    return;
+  }
   const ss   = SpreadsheetApp.getActiveSpreadsheet();
   const sh   = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const lr   = sh.getLastRow();
@@ -197,8 +171,8 @@ function verifySchemaStage0() {
  * Nothing here writes to any sheet. Safe to run anytime.
  */
 function auditPlayersDeep() {
-  const TARGET_NICKS = ['Mudvin'];//['先有中系后有天不玩中系是汗见']//['Рыбак_сталин']//['irani-sina']//['SpawnUROPPantsir', 'SergeyBog9', 'redgegoo'];
-  // Add more nicks here as needed, e.g. from a Points Review conflict list.
+  const TARGET_NICKS = MANUAL_NICKS;   // например, из списка конфликтов Points Review
+  if (!TARGET_NICKS.length) { Logger.log('MANUAL_NICKS пуст — впиши ники в начале wt_manual.gs.'); return; }
   const ss     = SpreadsheetApp.getActiveSpreadsheet();
   const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const alSh   = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
@@ -316,7 +290,8 @@ function auditPlayersDeep() {
   Logger.log('════════════════════════════════════════');
 }
 function floorCeilAudit() {
-  const NICK = 'Рыбак_сталин';
+  const NICK = MANUAL_NICK;
+  if (!NICK) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const sh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const lr = sh.getLastRow();
@@ -453,8 +428,9 @@ function validateReviewPlan() {
   Logger.log('\n─── ОСТАЮТСЯ В ЛИСТЕ (' + open.length + ')\n' + open.join('\n'));
 }
 function probePassedBy() {
+  const nick = MANUAL_NICK;
+  if (!nick) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const nick = '_Hagen_';
   const snaps = ss.getSheetByName(SHEETS.SNAPSHOTS).getDataRange().getValues().slice(1)
     .filter(function (r) { return r[SC.NICK] === nick; })
     .sort(function (a, b) { return tsToStr_(a[SC.TS]).localeCompare(tsToStr_(b[SC.TS])); });
@@ -477,9 +453,9 @@ function probePassedBy() {
  * Validates whether the new 01:00 snapshot checkpoint (see setupTriggers_,
  * plan item 1а) is early enough for Gaijin's backend to have registered
  * cycle-boundary expiry, or whether it's STILL catching a stale pre-expiry
- * value (same failure mode we found with the old 00:05 trigger — mft888/
- * Тысяча сакур/SpawnUROPPantsir all showed a same-cycle drop 6h AFTER the
- * boundary, meaning the boundary-adjacent read was stale).
+ * value (same failure mode we found with the old 00:05 trigger — three
+ * players all showed a same-cycle drop 6h AFTER the boundary, meaning the
+ * boundary-adjacent read was stale).
  *
  * Picks the 5 highest-K.эфф players (highest efficiency = most likely to
  * have a genuinely full, actively-decaying window, so an expiry event is
@@ -621,14 +597,15 @@ function findLegacySheets() {
   Logger.log('✅ Удалено листов: ' + unknown.length);
 }
 /**
- * Investigated: Mudvin/Frunek#1/THEambush5/leshii68520/f1lot missing from
+ * Investigated: several players missing from
  * Activity Log entirely despite appearing in Report (i.e. present in
  * Snapshots). Checks every stage of the pipeline that should have created
  * their AL row: latest-snapshot roster membership, current AL rows (exact
  * match), UID map, and any stuck runProfileFetchBatch state.
  */
 function debugMissingFromActivityLog() {
-  const TARGET_NICKS = ['Mudvin', 'Frunek#1', 'THEambush5', 'leshii68520', 'f1lot'];
+  const TARGET_NICKS = MANUAL_NICKS;
+  if (!TARGET_NICKS.length) { Logger.log('MANUAL_NICKS пуст — впиши ники в начале wt_manual.gs.'); return; }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   // 1. Are they in the latest Snapshot (i.e. current roster per our own data)?
   const latestNicks = getLatestNicks_(ss);
@@ -690,11 +667,12 @@ function debugMissingFromActivityLog() {
   Logger.log('\n✅ Диагностика завершена.');
 }
 /**
- * Investigated: irani-sina zone-1 misclassification (initialTotal=0 case),
+ * Investigated: a zone-1 misclassification (initialTotal=0 case),
  * and general per-player Snapshot/Activity Log cross-check. Read-only.
  */
 function debugPlayerSnapshots() {
-  const NICK = 'irani-sina'; // ← change to the player under investigation
+  const NICK = MANUAL_NICK;
+  if (!NICK) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   const ss     = SpreadsheetApp.getActiveSpreadsheet();
   const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const alSh   = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
@@ -729,12 +707,13 @@ function debugPlayerSnapshots() {
     ));
 }
 /**
- * Investigated: Just_Grinding / YBunnywrote points calculation discrepancy.
+ * Investigated: a points calculation discrepancy for specific players.
  * Dumps raw Snapshot rows, per-cycle max totals, and the resulting deltas
  * exactly as calcDeltas_ would compute them — read-only, no sheet writes.
  */
 function debugSpecificPlayers() {
-  const TARGET_PLAYERS = ['YBunnywrote'];//['irani-sina']//['先有中系后有天不玩中系是汗见']//['Рыбак_сталин']//['Just_Grinding', 'YBunnywrote'];
+  const TARGET_PLAYERS = MANUAL_NICKS;
+  if (!TARGET_PLAYERS.length) { Logger.log('MANUAL_NICKS пуст — впиши ники в начале wt_manual.gs.'); return; }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const snapLR = snapSh.getLastRow();
@@ -877,8 +856,8 @@ function debugLastSeenSignals() {
  */
 function manuallyCreditCycles() {
   const CONFIRM_WRITE = false; // ← flip to true after reviewing the log, then re-run
-  const NICK = 'Рыбак_сталин';//'irani-sina'; //'Рыбак_сталин'; 
-  // cycle → verified points, read off the player's real in-game reward
+  const NICK = 'ExampleNick';   // ← пример: впиши ник игрока
+  // Пример данных — замени на свои. cycle → verified points, read off the player's real in-game reward
   // history (date → cycle mapping: a reward dated D credits the cycle whose
   // window ENDS on D — e.g. reward "10.07" credits the cycle spanning 07-10.07).
   const MANUAL_CREDITS = {
@@ -934,9 +913,9 @@ function manuallyCreditCycles() {
 }
 /**
  * Manually inject verified per-cycle total_activity values (read off the
- * player's real in-game reward history, same source as the Mudvin screenshot
- * verification earlier) as SYNTHETIC Snapshot rows — for cycles where BOTH
- * live Snapshots AND the backup are permanently empty (e.g. SpawnUROPPantsir's
+ * player's real in-game reward history, same source as an earlier screenshot
+ * verification) as SYNTHETIC Snapshot rows — for cycles where BOTH
+ * live Snapshots AND the backup are permanently empty (e.g. a real case:
  * cycles 2-13, lost to the Alumni-purge bug before any backup existed).
  *
  * Deliberately works through the SAME Snapshots pipeline as everything else
@@ -963,22 +942,24 @@ function insertManualSnapshotRows() {
   // value from the previous cycle, where the true end-of-cycle total is higher
   // but was never captured (sparse early-July schedule). Set true ONLY when
   // you've verified the supplement is correct; the old real rows are kept, the
-  // synthetic one just raises the max. See irani-sina cycle-10 analysis.
+  // synthetic one just raises the max. See the cycle-10 example below.
   const ALLOW_SUPPLEMENT = false; // ← set true together with CONFIRM_MERGE for supplement mode
-  const NICK = 'YBunnywrote';
+  const NICK = 'ExampleNick';   // ← пример: впиши ник игрока
   const ROLE = 'Commander';
-  const JOIN = '04.06.2026'; // as shown in the live roster — keep consistent
+  const JOIN = '01.06.2026'; // as shown in the live roster — keep consistent
+  if (NICK === 'ExampleNick') { Logger.log('NICK — пример: впиши ник игрока, роль и дату вступления в теле функции.'); return; }
   // Fill in from verified real in-game reward-history data (cycle → total
   // total_activity AT THE END of that cycle — same "byCycle max" semantics
   // the rest of the pipeline uses). Use getCycleDates_(cycle) in the Script
   // Editor console if you need exact date boundaries for a cycle number.
   //
-  // irani-sina cycle 10: raw snapshots only show 720 (a stale tail from
+  // Example, cycle 10: raw snapshots only show 720 (a stale tail from
   // cycle 9). The true end-of-cycle-10 total is 1080 (verified by the
   // subsequent growth pattern + later game rewards). Supplementing byCycle[10]
   // to 1080 fixes the one-cycle desync that surfaced as the 369 conflict on
   // cycle 21. ts must fall within cycle 10's window (getCycleDates_(10)) and
   // be LATER than the existing 07.07 19:00 snapshot so it reads as end-of-cycle.
+  // Пример строки — замени на свои.
   const MANUAL_ROWS = [
     { cycle: 17, total: 3960, ts: '2026-07-28T18:00:00.000Z' },
   ];
@@ -1052,7 +1033,8 @@ function insertManualSnapshotRows() {
  * waiting for the next scheduled scan.
  */
 function backfillMissingActivityLogRows() {
-  const TARGET_NICKS = ['Mudvin', 'Frunek#1', 'f1lot']; // ← edit as needed
+  const TARGET_NICKS = MANUAL_NICKS;
+  if (!TARGET_NICKS.length) { Logger.log('MANUAL_NICKS пуст — впиши ники в начале wt_manual.gs.'); return; }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const latestNicks = getLatestNicks_(ss);
   const toProcess = TARGET_NICKS.filter(n => latestNicks.includes(n));
@@ -1222,11 +1204,12 @@ function repairDuplicateActivityLogColumns() {
  * Identifies the pair by finding a 'superseded'-status or 'left'-status duplicate,
  * then merges POINTS_HISTORY/POINTS_LIFETIME by hand.
  *
- * Usage: change NICK below to the affected player and run once from GAS editor.
+ * Usage: set MANUAL_NICK (top of the file) to the affected player and run once from GAS editor.
  * Kept for history + in case a future Type B merge needs the same manual fix.
  */
 function repairTypeBActivityLog() {
-  const NICK = 'SpawnUROPPantsir'; // ← change to affected player nick
+  const NICK = MANUAL_NICK;
+  if (!NICK) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   const ss   = SpreadsheetApp.getActiveSpreadsheet();
   const alSh = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const lr   = alSh.getLastRow();
@@ -1424,7 +1407,8 @@ function cleanupStaleAlumniForActivePlayers() {
  * Wired to menu: "🧪 Тест: один профиль (Firecrawl)"
  */
 function testFirecrawlProfile() {
-  const testNick = 'YBunnywrote';
+  const testNick = MANUAL_NICK;
+  if (!testNick) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   let ui = null;
   try { ui = SpreadsheetApp.getUi(); } catch(e) { /* no UI context */ }
   if (ui) ui.alert('⏳ Запрашиваю профиль ' + testNick + ' через Firecrawl...\n\nМожет занять 5-15 секунд.');
@@ -1511,10 +1495,9 @@ function testFirecrawlProfile() {
  */
 // Запуск конкретного ника из редактора: выбрать в списке Run эту функцию.
 // Через список аргумент не передать — GAS всегда вызывает без аргументов,
-// поэтому ник правится здесь, одной строкой. В объявлении testReplayAPI(nick)
-// стоит ИМЯ параметра: подставить туда значение нельзя, это синтаксис языка.
+// поэтому ник берётся из MANUAL_NICK в начале файла.
 function testReplayAPIForNick() {
-  testReplayAPI('Mr_soapp');
+  testReplayAPI(MANUAL_NICK);
 }
 function testReplayAPI(nick) {
   let ui = null;
@@ -1528,11 +1511,10 @@ function testReplayAPI(nick) {
     return;
   }
   // Ник берётся из аргумента, если функцию зовут ИЗ КОДА. Из редактора
-  // аргумент передать нельзя — GAS запускает выбранную в списке функцию
-  // всегда без аргументов, а вписать значение в объявление нельзя, там
-  // стоит имя параметра. Для запуска руками есть обёртка
-  // testReplayAPIForNick() выше: ник правится в ней.
-  const testNick = nick || 'YBunnywrote';
+  // аргумент передать нельзя — для запуска руками есть обёртка
+  // testReplayAPIForNick() выше, она берёт MANUAL_NICK.
+  const testNick = nick || MANUAL_NICK;
+  if (!testNick) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   if (ui) ui.alert('⏳ Запрашиваю реплеи ' + testNick + '...');
   else Logger.log('⏳ Запрашиваю реплеи ' + testNick + '...');
   const result = fetchReplaysForPlayer_(testNick, 20, 1);
@@ -1612,8 +1594,8 @@ function reportScriptPropsByPrefix() {
 // ╚══════════════════════════════════════╝
 // Правится РЕЗУЛЬТАТ движка, а не снимки. Снимки — наблюдение: total
 // действительно вырос, и трогать их нельзя (append-only, knowledge.md §2, «Инварианты»). Неверен
-// бывает вывод: вливание пришло за цикл старше окна (`_Hagen_` 22.09,
-// `Khamyak#1` c22) или схлопнулись два цикла. Такой цикл движок вывести не
+// бывает вывод: вливание пришло за цикл старше окна (реальный случай
+// 22.09, c22) или схлопнулись два цикла. Такой цикл движок вывести не
 // может в принципе, значение берётся из истории наград в игре.
 //
 // Статус PS_MANUAL переживает пересчёт — поставленное здесь значение
@@ -1757,7 +1739,7 @@ function repairMissedDeparturesDryRun() { repairMissedDepartures_(false); }
 function repairMissedDeparturesApply() { repairMissedDepartures_(true); }
 
 // Раньше detectAlumni_ пропускал ник, уже бывший в Alumni, и
-// повторный уход терялся (PersonalJesus44 23.09). Ищем тех, кого нет в
+// повторный уход терялся (реальный случай 23.09). Ищем тех, кого нет в
 // последнем снимке, чей последний снимок позже последнего записанного
 // ухода, и дописываем уход так же, как его записал бы detectAlumni_.
 // Смотрим только последние 45 дней: дальше чистка могла унести строки, и

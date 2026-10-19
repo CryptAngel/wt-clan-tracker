@@ -1135,7 +1135,7 @@ function updateLastSeenFromTotal_(ss, currentMembers, now) {
     // So here we deliberately do NOT trust the anchor assumption: only Zone
     // 3 (history[exitCycle], actually computed from real tracked snapshots)
     // counts as verified evidence that something was expiring. Confirmed bug:
-    // mft888/Тысяча сакур both showed AL.SEEN stamped exactly at
+    // two players both showed AL.SEEN stamped exactly at
     // a cycle boundary despite a fully flat total (real inactivity) — their
     // exitCycle happened to land exactly on their own startCycle that cycle,
     // and initialTotal alone was enough to flip a zero raw delta positive.
@@ -1235,14 +1235,14 @@ function diffRoster_(ss, currentNicks) {
 // Переименование внутри клана видно по самому снимку: пришедший ник со
 // старой датой вступления. Новичок вступает в день прихода, вернувшийся
 // получает новую дату; старую дату приносит только смена ника. UID тут не
-// помощник: у нового ника его не будет до первого боя (28.09, Renamed#8567
-// → BABKIN_PUK висел новичком с 3960 «из ниоткуда»).
+// помощник: у нового ника его не будет до первого боя (28.09: игрок после
+// принудительной смены ника висел новичком с 3960 «из ниоткуда»).
 // Защиты:
 //   • дата вступления раньше дня прошлого снимка (минус сутки на часовые
 //     пояса Gaijin) — иначе ушедший в день вступления новичок сошёлся бы с
 //     пришедшим в тот же день;
 //   • нового ника не было ни в одном прежнем снимке — ранние неполные
-//     ростеры давали «ушёл YBunnywrote, пришёл Lex_L» с одной датой;
+//     ростеры давали «ушёл один ник, пришёл другой» с одной датой;
 //   • тотал нового не меньше: между снимками он мог сыграть, а уход обнулил бы;
 //   • пара одна в обе стороны — иначе не угадываем.
 // Не пойманное здесь ловит UID после боя (rememberUid_, Type B).
@@ -1392,14 +1392,14 @@ function calcDeltas_(rows) {
 // (PENDING_PTS_PER_BATTLE = 15/бой, разброс по замерам 1.0–72.0).
 // Параметр pointsStatus сюда передаётся, но не используется. Это осознанное
 // решение, а не недосмотр: мнимые числа оставлены видимыми. Помнить об этом
-// при чтении кик-листа — RAIDER_42 c31 даёт 90 очков из шести боёв.
+// при чтении кик-листа — шесть боёв дают 90 очков из воздуха.
 // Бои по циклам из Replay: окно battles_by_cycle и накопитель replay_seen
 // склеиваются ПО МАКСИМУМУ, а не перезаписью.
 //
 // Окно перезаписывается каждым проходом тем, что попало в последние
 // REPLAY_MAX_PAGES страниц, и у активного игрока оно короче накопителя.
 // Перезапись выбрасывала бы как раз то, ради чего накопитель заведён:
-// у KasKuBii за цикл 30 накопитель помнил 12 боёв, окно после прохода — 7.
+// у активного игрока за цикл 30 накопитель помнил 12 боёв, окно после прохода — 7.
 //
 // Склейка живёт здесь одной функцией, потому что читателей у неё двое —
 // Report и Player Detail, — и написанная дважды она разъезжается: именно так
@@ -2423,7 +2423,7 @@ function updatePlayerDetail_(nick) {
 
   // Граница хранения истории. points_by_cycle держит только окно
   // POINTS_HISTORY_CYCLES — всё, что старше, из кэша выкатилось. Это НЕ ноль
-  // активности, это отсутствие данных, и рисовать там 💀 нельзя: у Lex_L
+  // активности, это отсутствие данных, и рисовать там 💀 нельзя: у игрока
   // циклы 12–20 выглядели мёртвыми, хотя он всё это время играл на максимум.
   //
   // Запасной расчёт (сырая дельта) для таких циклов не годится: у игрока с
@@ -2823,7 +2823,7 @@ function mergeActivityLogTypeB_(ss, oldNick, newNick) {
 // (otherwise two AL rows would both be named newNick and the merge logic breaks).
 // Rename Snapshots (Type B: same as Type A) and REMOVE the matching Alumni
 // row entirely (not rename it).
-// Why remove, not rename (found via auditPlayersDeep on SpawnUROPPantsir):
+// Why remove, not rename (found via auditPlayersDeep on a real case):
 // the intended rule is "remove from Alumni, the player is back", but this function
 // used to only RENAME the Alumni row's nick field, leaving its stale
 // left_cycle (from the OLD departure) intact. getPurgeableAlumniNicks_ reads
@@ -3209,7 +3209,7 @@ function alumniExits_(ss) {
 // Возвращает { ts, cycle, why } первого снимка нового членства или null.
 //
 // Уход из полка обнуляет total — всегда, даже на полчаса внутри цикла
-// (эксперимент 25.09, _Hagen_: 48 → кик → возврат → 0; Дядя Фёдор 16.09 →
+// (эксперимент 25.09: 48 → кик → возврат → 0; второй случай 16.09 →
 // 19.09). Заработанное до ухода в total больше не отражено, и движок,
 // продолжая историю по старым снимкам, получил бы сумму окна, которой в
 // total нет (knowledge.md §8, п. 3). Поэтому вход движка режется по последнему возвращению.
@@ -3346,7 +3346,7 @@ function recalcAllPoints_(quiet, ui) {
     if (_blank(alogData[idx][AL.INITIAL_TOTAL])) put(AL.INITIAL_TOTAL, result.initialTotal || 0);
     // Never DECREASE cyclesLifetime automatically. Some cycles can be
     // permanently unrecoverable from Snapshots (e.g. an early Alumni-purge
-    // bug wiped history before any backup existed — see SpawnUROPPantsir),
+    // bug wiped history before any backup existed — seen in a real case),
     // so the computed value is only a proven FLOOR from available data, not
     // the true total. An officer can manually raise this number directly in
     // Activity Log after checking the player's real in-game reward history
@@ -3381,7 +3381,7 @@ function recalcAllPoints_(quiet, ui) {
   // Карта ручных правок: цикл, принятый офицером, вопросов не вызывает даже
   // если его снимки в карантине — человек уже посмотрел и решил. Ядро своим
   // строкам такой фильтр ставит само, карантинным — некому, они рождаются
-  // здесь. Без этого leowpold c31 вернулся бы сразу после того, как его
+  // здесь. Без этого цикл с потерей на клампе вернулся бы сразу после того, как его
   // закрыли вручную.
   const manualByNick = {};
   alogData.forEach(function (r) {
