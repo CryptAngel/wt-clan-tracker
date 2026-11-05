@@ -1,11 +1,12 @@
 // Версия и настройки кода; переопределения — в ⚙️ Config, секреты — в wt_secrets.gs.
 // Растёт при изменении ядра — вместе с git-тегом и записью в CHANGELOG.md.
-const VERSION = '4.2.6';
+const VERSION = '4.2.7';
 
 const CONFIG = {
   SQB_IDLE_TICK_MAX_MS: 60000,
   SQB_WORK_TICK_MAX_MS: 240000,
   SQB_TRIGGER_DAY_MAX_MIN: 70,
+  SQB_REPLAY_PASS_MAX_H: 6,
   SQB_SEASON_START_HOUR_UTC: 14,
   SQB_BR_RETRY_HOURS: 1,
   SQB_BR_REFRESH_HOURS: 24,

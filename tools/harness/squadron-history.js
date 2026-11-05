@@ -47,4 +47,11 @@ qr(`WT_SECRETS.GAIJIN_COOKIES='fixture'; sqbRoster_=()=>({uidByNick:{A:1,B:2,C:3
 assert.deepStrictEqual(heads.slice(0,3),[['A',1],['B',1],['C',1]],'первый запуск: головы остальных раньше глубоких страниц');
 assert.strictEqual(q.gas.state.props.get('SQB_HISTORY_OFFSET'),'1');
 assert(!q.gas.state.props.has('SQB_HISTORY_B'),'покрытие не выдумывается для непрочитанной истории');
-console.log('Самостоятельный SqB: добор, знакомые ID, сетевой сбой, продолжение и граница снимков: ВСЁ ПРОШЛО');
+qr(`var clock=0;Date.now=()=>clock;wtModuleOn_=()=>true;
+  sqbEnsureConfig_=()=>{};sqbSeasonTurnover_=()=>{};wtSqbScheduleTick_=()=>{};
+  sqbActiveWindows_=()=>[];sqbPhase_=()=>({phase:'pre'});
+  sqbForcedSnapshot_=()=>{clock+=70000;};sqbRetryClosedReport_=()=>{};
+  runSquadronTick();`);
+assert(q.gas.state.logs.some(line=>line.includes('tick_ms=70000') && line.includes('limit_ms=240000') && line.endsWith('OK')),
+  'полный снимок pre использует рабочий лимит, а не обычные 60 секунд');
+console.log('Самостоятельный SqB: добор, продолжение, граница снимков и лимит pre: ВСЁ ПРОШЛО');

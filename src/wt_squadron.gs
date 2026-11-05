@@ -1,6 +1,6 @@
 // Полковые бои: сбор, рейтинги, витрина и отчёты.
 // Устройство — docs/knowledge.md §13; модуль работает без разбора реплеев.
-const SQUADRON_VERSION = '4.13.1';
+const SQUADRON_VERSION = '4.13.2';
 
 // Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
 // по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
@@ -318,6 +318,7 @@ function runSquadronTick() {
       sqbScan_(ss, now);
       sqbScheduleClose_(now, ph);
     } else if (ph && ph.phase === 'pre') {
+      tickLimit = CONFIG.SQB_WORK_TICK_MAX_MS;
       sqbForcedSnapshot_(ss, now, ph);
     } else if (ph && ph.phase === 'close') {
       tickLimit = CONFIG.SQB_WORK_TICK_MAX_MS;
