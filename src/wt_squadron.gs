@@ -1,6 +1,6 @@
 // Полковые бои: сбор, рейтинги, витрина и отчёты.
 // Устройство — docs/knowledge.md §13; модуль работает без разбора реплеев.
-const SQUADRON_VERSION = '4.13.0';
+const SQUADRON_VERSION = '4.13.1';
 
 // Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
 // по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
@@ -304,25 +304,34 @@ function sqbDailyReportOn_(ss) {
 function runSquadronTick() {
   // Триггер мог остаться от прежней установки: выключенный модуль молчит.
   if (!wtModuleOn_('squadron')) { log_('squadron: модуль выключен (module_squadron в Config), тик пропущен'); return; }
-  const ss  = SpreadsheetApp.getActiveSpreadsheet();
-  const now = new Date();
-  sqbEnsureConfig_(ss);
-  sqbSeasonTurnover_(ss);
-  wtSqbScheduleTick_(ss, now);
-  const ph = sqbPhase_(now, sqbActiveWindows_(ss));
-  if (ph && ph.phase === 'scan') {
-    sqbScan_(ss, now);
-    sqbScheduleClose_(now, ph);
-  } else if (ph && ph.phase === 'pre') {
-    sqbForcedSnapshot_(ss, now, ph);
-  } else if (ph && ph.phase === 'close') {
-    sqbClose_(ss, now, ph);
+  const tickStart = Date.now();
+  let tickLimit = CONFIG.SQB_IDLE_TICK_MAX_MS;
+  try {
+    const ss  = SpreadsheetApp.getActiveSpreadsheet();
+    const now = new Date();
+    sqbEnsureConfig_(ss);
+    sqbSeasonTurnover_(ss);
+    wtSqbScheduleTick_(ss, now);
+    const ph = sqbPhase_(now, sqbActiveWindows_(ss));
+    if (ph && ph.phase === 'scan') {
+      tickLimit = CONFIG.SQB_WORK_TICK_MAX_MS;
+      sqbScan_(ss, now);
+      sqbScheduleClose_(now, ph);
+    } else if (ph && ph.phase === 'pre') {
+      sqbForcedSnapshot_(ss, now, ph);
+    } else if (ph && ph.phase === 'close') {
+      tickLimit = CONFIG.SQB_WORK_TICK_MAX_MS;
+      sqbClose_(ss, now, ph);
+    }
+    // Отчёт закрытого вечера, который не ушёл (сбой вебхука), повторяется
+    // любым тиком — в том числе внутри окна, если вечер закрыли досрочно.
+    sqbRetryClosedReport_(ss, now);
+    // Дни, закрытые по расписанию: догоняем в пустых тиках.
+    if (!ph) sqbMaybePostDaily_(ss, now);
+  } finally {
+    const elapsed = Date.now() - tickStart;
+    log_('squadron: metrics tick_ms=' + elapsed + ' · limit_ms=' + tickLimit + ' · ' + (elapsed <= tickLimit ? 'OK' : 'OVER'));
   }
-  // Отчёт закрытого вечера, который не ушёл (сбой вебхука), повторяется
-  // любым тиком — в том числе внутри окна, если вечер закрыли досрочно.
-  sqbRetryClosedReport_(ss, now);
-  // Дни, закрытые по расписанию: догоняем в пустых тиках.
-  if (!ph) sqbMaybePostDaily_(ss, now);
 }
 
 // Вечер закрыт (снимок «после» сделан), а карточка не ушла — пробуем
@@ -526,18 +535,24 @@ function sqbScan_(ss, now) {
     const batch = sqbNewBatch_();
     const t0 = Date.now();
 
-    // Если бюджет кончился, следующий тик начнёт с того, на ком остановились:
-    // иначе хвост списка не опрашивался бы никогда.
+    // Новый сезон не превращает оперативную очередь в полный пересмотр истории.
     const offset = (parseInt(props.getProperty(SQB.PROP_OFFSET)) || 0) % targets.length;
+    const recentDeadline = t0 + CONFIG.SQB_IDLE_TICK_MAX_MS - 5000;
     let done = 0, stopped = '';
     for (; done < targets.length; done++) {
-      if (Date.now() - t0 > SQB.SCAN_BUDGET_MS) { stopped = 'бюджет времени'; break; }
+      if (Date.now() >= recentDeadline) { stopped = 'оперативный бюджет'; break; }
       const nick = targets[(offset + done) % targets.length];
-      const r = sqbScanPlayer_(nick, roster, known, seasonFrom, batch, t0 + SQB.SCAN_BUDGET_MS);
-      if (r === 'budget') { stopped = 'бюджет времени, страница сохранена'; break; }
+      const r = sqbScanPlayer_(nick, roster, known, seasonFrom, batch, recentDeadline, { recent: true, maxPages: 1 });
       if (r === 'cookies') { stopped = 'Replay не авторизуется — обнови куки'; break; }
+      if (r === 'budget') { stopped = 'оперативный бюджет'; break; }
     }
     props.setProperty(SQB.PROP_OFFSET, String(done < targets.length ? (offset + done) % targets.length : 0));
+    // Один фоновый шаг после оперативной очереди; свой курсор не блокирует хвост.
+    const background = (parseInt(props.getProperty('SQB_HISTORY_OFFSET')) || 0) % targets.length;
+    if (stopped.indexOf('куки') < 0 && Date.now() - t0 < CONFIG.SQB_WORK_TICK_MAX_MS - 60000) {
+      sqbScanPlayer_(targets[background], roster, known, seasonFrom, batch, t0 + CONFIG.SQB_WORK_TICK_MAX_MS - 60000, { maxPages: 2 });
+      props.setProperty('SQB_HISTORY_OFFSET', String((background + 1) % targets.length));
+    }
 
     const written = sqbFlush_(ss, batch);
     const id = sqbIdentify_(ss, t0 + SQB.IDENT_DEADLINE_MS, 'tick');
@@ -549,7 +564,7 @@ function sqbScan_(ss, now) {
                     (Object.keys(batch.incomplete).length ? ' · идёт боёв: ' + Object.keys(batch.incomplete).length : '') +
                     (stopped ? ' · прервано: ' + stopped : '');
     setConfig_(ss, SQB.LAST_SCAN, summary);
-    log_('squadron: скан ' + summary);
+    log_('squadron: скан ' + summary + ' · scan_ms=' + (Date.now() - t0) + ' · recent_players=' + done + ' · deep_offset=' + background);
     if (written || id.done) sqbRebuildAnalytics_(ss);
     return { players: done, of: targets.length, written: written, stopped: stopped, identified: id.done,
              incomplete: Object.keys(batch.incomplete).length };
@@ -559,15 +574,16 @@ function sqbScan_(ss, now) {
 }
 
 // Незавершённый добор хранит страницу. Знакомый бой не доказывает, что глубже нет пропуска.
-function sqbScanPlayer_(nick, roster, known, seasonFrom, batch, deadline) {
-  const props = PropertiesService.getScriptProperties(), key = 'SQB_HISTORY_' + encodeURIComponent(nick);
+function sqbScanPlayer_(nick, roster, known, seasonFrom, batch, deadline, options) {
+  options = options || {};
+  const props = PropertiesService.getScriptProperties(), key = (options.recent ? 'SQB_RECENT_' : 'SQB_HISTORY_') + encodeURIComponent(nick);
   let history; try { history = JSON.parse(props.getProperty(key) || '{}'); } catch (e) { history = {}; }
   if (history.seasonFrom !== seasonFrom) history = { seasonFrom: seasonFrom };
-  const min = Math.max(seasonFrom, (history.covered || seasonFrom) - 30 * 60000);
+  const min = options.recent ? Math.max(seasonFrom, Date.now() - 2 * 3600000) : Math.max(seasonFrom, (history.covered || seasonFrom) - 30 * 60000);
   const resume = history.page || 1;
   let page = 1, steps = 0;
   if (!history.until) history.until = Date.now();
-  while (steps < SQB.SCAN_MAX_PAGES) {
+  while (steps < (options.maxPages || SQB.SCAN_MAX_PAGES)) {
     if (deadline && Date.now() >= deadline) { history.page = page; props.setProperty(key, JSON.stringify(history)); return 'budget'; }
     if (steps++) Utilities.sleep(1500);
     const res = fetchReplaysForPlayer_(nick, SQB.SCAN_PAGE_SIZE, page, 'clanBattle');
@@ -592,7 +608,7 @@ function sqbScanPlayer_(nick, roster, known, seasonFrom, batch, deadline) {
     page = page === 1 && resume > 1 ? resume : page + 1;
   }
   history.page = page; props.setProperty(key, JSON.stringify(history));
-  return 'budget';
+  return 'pages';
 }
 
 function sqbKnownSessions_(ss) {

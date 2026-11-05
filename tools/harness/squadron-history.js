@@ -35,4 +35,16 @@ assert.deepStrictEqual(calls, [], 'бюджет сохраняет страни�
 assert.strictEqual(JSON.parse(p.gas.state.props.get('SQB_HISTORY_Q')).page, 1);
 assert.strictEqual(run(`sqbRatingsSeason_(['', '2026-11-01', 'morning', 'post', '2026S6'])`), '2026S5', 'старые метки утренних снимков читаются по границе окна');
 assert.strictEqual(run(`sqbRatingsSeason_(['', '2026-11-01', 'evening', 'pre', '2026S5'])`), '2026S6');
+const q = load({ secrets: 'example', exclude: projectFiles().filter(f => f.startsWith('wt_sqbreplay')) });
+const qr = code => vm.runInContext(code, q.ctx), heads = [];
+q.call('setup');
+q.ctx.fetchReplaysForPlayer_ = (nick,size,page) => { heads.push([nick,page]); return {ok:true,items:Array.from({length:size},(_,i)=>({
+  sessionIdHex:nick+page+i,isCompleted:true,endTime:Date.now()/1000,startTime:Date.now()/1000-300
+}))}; };
+qr(`WT_SECRETS.GAIJIN_COOKIES='fixture'; sqbRoster_=()=>({uidByNick:{A:1,B:2,C:3}}); sqbScanTargets_=()=>['A','B','C'];
+  sqbCollect_=()=> 'ours'; sqbFlush_=()=>0; sqbIdentify_=()=>({done:0,left:0}); sqbRebuildAnalytics_=()=>{};
+  sqbScan_(SpreadsheetApp.getActiveSpreadsheet(),new Date())`);
+assert.deepStrictEqual(heads.slice(0,3),[['A',1],['B',1],['C',1]],'первый запуск: головы остальных раньше глубоких страниц');
+assert.strictEqual(q.gas.state.props.get('SQB_HISTORY_OFFSET'),'1');
+assert(!q.gas.state.props.has('SQB_HISTORY_B'),'покрытие не выдумывается для непрочитанной истории');
 console.log('Самостоятельный SqB: добор, знакомые ID, сетевой сбой, продолжение и граница снимков: ВСЁ ПРОШЛО');
