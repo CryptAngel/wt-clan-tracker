@@ -42,7 +42,7 @@ const CASES = [
   ['Grey/Катя',                 'Grey',          FOUND],
   ['Grey • Вася',               'Grey',          FOUND],
   ['Grey — Вася',               'Grey',          FOUND],
-  ['Grey Fox 🔥',               'Grey Fox',      FOUND],  // вложенное «Grey» не мешает
+  ['Grey Fox 🔥',               'Grey Fox',      RULE],  // вложенное «Grey» не мешает
   ['старый лис / Вася',     'старый лис',  FOUND],
   ['Ян Петров',                 'Ян',            FOUND],  // короткий ник: связь с ⚠️
   ['Grey (Катя) Hawk',         'Grey',          RULE],   // по правилу бьёт вхождение

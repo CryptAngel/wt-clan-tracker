@@ -1,11 +1,6 @@
-// ═══════════════════════════════════════════════════════════════
-// WT CLAN TRACKER — wt_discord.gs (модуль «Discord»)
-// Связь игроков с Discord-сервером полка: скан участников, значки в Report,
-// кик-лист и отчёты полковых через вебхуки.
-// ═══════════════════════════════════════════════════════════════
-
-// Версия модуля: растёт при каждой правке этого файла.
-const DISCORD_VERSION = '4.2.6';
+// Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
+// Настройки доступа и публикаций — docs/discord.md.
+const DISCORD_VERSION = '4.2.7';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -303,6 +298,7 @@ const DISCORD_KICK_CACHE = 'DISCORD_KICK_CACHE';
 function wtModule_discord() {
   return {
     name: 'discord', title: '💬 Discord', version: DISCORD_VERSION, order: 20,
+    postSeasonSchedule: discordSeasonSchedule_,
     menu: function (ui, diag) { return discordMenuItems_(ui.createMenu('💬 Discord'), diag); },
     installTriggers: discordInstallTrigger_,
     configActions: function (withLock) {
@@ -1366,6 +1362,48 @@ function discordHookSend_(hook, body, opts) {
 }
 
 // ── Статус ───────────────────────────────────────────────────────
+
+// Сохранённый ID связывает повторы и исправления с одним сезонным объявлением.
+function discordSeasonSchedule_(schedule, hook, now) {
+  const props = PropertiesService.getScriptProperties(), target = wtSqbScheduleTarget_(now);
+  const today = new Date(now.getTime() + 3 * 3600000).toISOString().slice(0, 10);
+  const first = new Date(wtSqbSeasonRange_(target).from).toISOString().slice(0, 10);
+  const lock = LockService.getScriptLock(), owned = !lock.hasLock();
+  if (owned && !lock.tryLock(1000)) return { ok: false, reason: 'занято' };
+  try {
+    let all;
+    try { all = JSON.parse(props.getProperty('DISCORD_SEASON_SCHEDULE') || '{}'); } catch (e) { all = {}; }
+    const state = all[target] || {};
+    // Установка посреди сезона не рассылает старые объявления. Неудача первого дня остаётся в очереди.
+    if (today === first) state.pending = true;
+    if (!state.id && !state.pending) return { ok: false, reason: 'не первый день сезона' };
+    all[target] = state;
+    Object.keys(all).sort().slice(0, -3).forEach(function (k) { delete all[k]; });
+    props.setProperty('DISCORD_SEASON_SCHEDULE', JSON.stringify(all));
+    if (!schedule || schedule.season !== target) return { ok: false, retry: true, reason: 'ожидается расписание ' + target };
+    const signature = JSON.stringify([schedule.from, schedule.to, schedule.weeks]);
+    if (state.id && state.signature === signature) return { ok: true, id: state.id, unchanged: true };
+    if (state.tried && now.getTime() - state.tried < CONFIG.SQB_BR_RETRY_HOURS * 3600000) return { ok: false, retry: true, reason: 'ожидается повтор отправки' };
+    state.tried = now.getTime();
+    props.setProperty('DISCORD_SEASON_SCHEDULE', JSON.stringify(all));
+    const date = function (s) { return s.slice(8, 10) + '.' + s.slice(5, 7) + '.' + s.slice(0, 4); };
+    const embed = {
+      title: '🏆 SQUADRON BATTLES SEASON', color: 0xD4AF37,
+      description: '**SEASON DURATION**\n`' + date(schedule.from) + ' — ' + date(schedule.to) +
+        '`\nНачало сезона: 17:00 МСК. Утренние бои первого дня — предыдущий сезон.\n\n**📋 WEEKLY BR ROTATION**',
+      fields: schedule.weeks.map(function (w, i) {
+        return { name: 'WEEK ' + ('0' + (i + 1)).slice(-2),
+          value: '**' + Number(w.br).toFixed(1) + ' BR**\n`' + w.from.slice(8, 10) + '.' + w.from.slice(5, 7) + ' — ' +
+            w.to.slice(8, 10) + '.' + w.to.slice(5, 7) + '`', inline: true };
+      }), footer: { text: 'SQUADRON BATTLES • SEASON SCHEDULE' }
+    };
+    const r = discordHookSend_(state.hook || hook, { embeds: [embed] }, { msgId: state.id || '' });
+    if (r.ok) { state.id = r.id || state.id; state.hook = state.hook || hook; state.signature = signature; state.pending = false; }
+    props.setProperty('DISCORD_SEASON_SCHEDULE', JSON.stringify(all));
+    log_('discord: расписание ' + target + ' — ' + (r.ok ? 'опубликовано/обновлено ' + state.id : r.reason));
+    return r;
+  } finally { if (owned) lock.releaseLock(); }
+}
 
 /** Сводка: последний скан, статус, число связей по статусам. */
 function reportDiscordStatus() {

@@ -1,11 +1,6 @@
-// ═══════════════════════════════════════════════════════════════
-// WT CLAN TRACKER — wt_squadron.gs (модуль «Полковые»)
-// Полковые бои: сбор по окнам, опознание соперника, рейтинги, витрина
-// 🏆 Squadron Seasons, отчёты в Discord. Устройство — docs/knowledge.md §13.
-// ═══════════════════════════════════════════════════════════════
-
-// Версия модуля: растёт при каждой правке этого файла.
-const SQUADRON_VERSION = '4.12.5';
+// Полковые бои: сбор, рейтинги, витрина и отчёты.
+// Устройство — docs/knowledge.md §13; модуль работает без разбора реплеев.
+const SQUADRON_VERSION = '4.13.0';
 
 // Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
 // по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
@@ -44,8 +39,7 @@ const SQB = {
   SCAN_BUDGET_MS:   240000,  // 4 мин из шести — остальное на запись и витрину
   SCAN_STALE_MS:    600000,  // флаг «скан идёт» старше 10 мин — упавшее выполнение
   SCAN_PAGE_SIZE:   20,
-  SCAN_MAX_PAGES:   3,       // за полчаса больше двух боёв не сыграть; глубже —
-                             // только при первом знакомстве, и то до начала сезона
+  SCAN_MAX_PAGES:   20,       // добор после простоя ограничен временем скана, а не тремя страницами
   IDENT_DEADLINE_MS: 300000, // опознание — на остаток выполнения после скана;
                              // минута до лимита GAS — на запись кэша и витрину
 
@@ -115,23 +109,11 @@ const SQB_WINDOWS_DEFAULT = 'evening';
 // Сезон полковых — два месяца, шесть в году, начало в нечётных месяцах.
 // Якорь не нужен: граница задана игрой и привязана к календарю, в отличие
 // от границы цикла активности, выбранной произвольно.
-function seasonId_(date) {
-  const d = date || new Date();
-  const y = d.getUTCFullYear();
-  const n = Math.floor(d.getUTCMonth() / 2) + 1;   // 0-1 → 1, 2-3 → 2, …
-  return y + 'S' + n;
-}
+function seasonId_(date) { return wtSqbSeasonId_(date); }
 
-function seasonStart_(date) {
-  const d = date || new Date();
-  const m = Math.floor(d.getUTCMonth() / 2) * 2;
-  return new Date(Date.UTC(d.getUTCFullYear(), m, 1, 0, 0, 0));
-}
+function seasonStart_(date) { return new Date(wtSqbSeasonRange_(seasonId_(date)).from); }
 
-function seasonEnd_(date) {
-  const s = seasonStart_(date);
-  return new Date(Date.UTC(s.getUTCFullYear(), s.getUTCMonth() + 2, 1, 0, 0, 0));
-}
+function seasonEnd_(date) { return new Date(wtSqbSeasonRange_(seasonId_(date)).to); }
 
 function sqbMinOfDay_(d) {
   return d.getUTCHours() * 60 + d.getUTCMinutes();
@@ -326,7 +308,7 @@ function runSquadronTick() {
   const now = new Date();
   sqbEnsureConfig_(ss);
   sqbSeasonTurnover_(ss);
-  sqbEnsureBrSchedule_(ss, now);
+  wtSqbScheduleTick_(ss, now);
   const ph = sqbPhase_(now, sqbActiveWindows_(ss));
   if (ph && ph.phase === 'scan') {
     sqbScan_(ss, now);
@@ -484,7 +466,7 @@ function sqbForcedSnapshot_(ss, now, ph, force) {
   const clan = (typeof CLAN_PAGE_META_ !== 'undefined' && CLAN_PAGE_META_ && CLAN_PAGE_META_.rating !== null)
     ? CLAN_PAGE_META_.rating : '';
   sh.getRange(sh.getLastRow() + 1, 1, 1, SQB.RATINGS_HDR.length).setValues([[
-    fmtTs_(latest.ts), ph.day.date, ph.window, ph.phase, seasonId_(latest.ts),
+    fmtTs_(latest.ts), ph.day.date, ph.window, ph.phase, seasonId_(new Date(Date.parse(ph.day.date + 'T00:00:00Z') + SQB_WINDOWS[ph.window].startMin * 60000)),
     JSON.stringify(latest.ratings), clan,
   ]]);
   if (ph.phase === 'post') sqbRebuildAnalytics_(ss);
@@ -521,7 +503,7 @@ function sqbScanTargets_(ss, roster) {
 // запись идёт только для session_id, которых в хронике ещё нет.
 //
 // Метка «последний прочитанный» не нужна: новый бой — это session_id,
-// которого нет в хронике. Поэтому пропущенный тик ничего не теряет.
+// которого нет в хронике; незавершённый добор продолжается следующим тиком.
 function sqbScan_(ss, now) {
   const props = PropertiesService.getScriptProperties();
   const running = parseInt(props.getProperty(SQB.PROP_RUNNING)) || 0;
@@ -551,7 +533,8 @@ function sqbScan_(ss, now) {
     for (; done < targets.length; done++) {
       if (Date.now() - t0 > SQB.SCAN_BUDGET_MS) { stopped = 'бюджет времени'; break; }
       const nick = targets[(offset + done) % targets.length];
-      const r = sqbScanPlayer_(nick, roster, known, seasonFrom, batch);
+      const r = sqbScanPlayer_(nick, roster, known, seasonFrom, batch, t0 + SQB.SCAN_BUDGET_MS);
+      if (r === 'budget') { stopped = 'бюджет времени, страница сохранена'; break; }
       if (r === 'cookies') { stopped = 'Replay не авторизуется — обнови куки'; break; }
     }
     props.setProperty(SQB.PROP_OFFSET, String(done < targets.length ? (offset + done) % targets.length : 0));
@@ -575,44 +558,41 @@ function sqbScan_(ss, now) {
   }
 }
 
-// Одна страница обычно; вторая и третья — только если вся первая состоит
-// из новых наших боёв, то есть выгрузка ещё не сомкнулась с хроникой.
-//
-// Чужой бой (за прошлый полк вернувшегося) останавливает листание так же,
-// как знакомый: в хронику он не попадёт никогда, и без этого правила
-// выгрузка из одних чужих боёв листалась бы до предела на каждом тике.
-// Наших боёв глубже чужого проход не теряет — они старше и уже были
-// прочитаны прежними тиками или разовым добором.
-function sqbScanPlayer_(nick, roster, known, seasonFrom, batch) {
-  for (let page = 1; page <= SQB.SCAN_MAX_PAGES; page++) {
+// Незавершённый добор хранит страницу. Знакомый бой не доказывает, что глубже нет пропуска.
+function sqbScanPlayer_(nick, roster, known, seasonFrom, batch, deadline) {
+  const props = PropertiesService.getScriptProperties(), key = 'SQB_HISTORY_' + encodeURIComponent(nick);
+  let history; try { history = JSON.parse(props.getProperty(key) || '{}'); } catch (e) { history = {}; }
+  if (history.seasonFrom !== seasonFrom) history = { seasonFrom: seasonFrom };
+  const min = Math.max(seasonFrom, (history.covered || seasonFrom) - 30 * 60000);
+  const resume = history.page || 1;
+  let page = 1, steps = 0;
+  if (!history.until) history.until = Date.now();
+  while (steps < SQB.SCAN_MAX_PAGES) {
+    if (deadline && Date.now() >= deadline) { history.page = page; props.setProperty(key, JSON.stringify(history)); return 'budget'; }
+    if (steps++) Utilities.sleep(1500);
     const res = fetchReplaysForPlayer_(nick, SQB.SCAN_PAGE_SIZE, page, 'clanBattle');
     if (!res.ok) {
+      history.page = page; props.setProperty(key, JSON.stringify(history));
       if (String(res.error || '').indexOf('cookies') >= 0) return 'cookies';
-      log_('squadron: ' + nick + ' — ' + res.error);
-      return 'error';
+      log_('squadron: ' + nick + ' — ' + res.error); return 'error';
     }
-    const items = res.items || [];
-    let boundary = false;
+    const items = res.items || []; let boundary = false;
     items.forEach(function (it) {
-      // Реплей виден уже во время боя. Незаконченный не пишем и знакомым
-      // не считаем: следующий скан возьмёт его законченным.
-      // Идущим считается только бой моложе 30 минут: дольше 25 бой не
-      // длится, а «незаконченный» старше — сбой данных, и закрытие окна
-      // из-за него ждать не должно.
       if (it.isCompleted === false) {
         if (Date.now() - it.startTime * 1000 < SQB_TAIL_MIN * 60000) batch.incomplete[it.sessionIdHex] = true;
         return;
       }
-      if (it.endTime * 1000 < seasonFrom) { boundary = true; return; }
-      if (known[it.sessionIdHex]) { boundary = true; return; }
-      if (sqbCollect_(batch, it, nick, roster.uidByNick[nick], roster) === 'foreign') {
-        batch.foreign[nick] = (batch.foreign[nick] || 0) + 1;
-        boundary = true;
-      }
+      if (it.endTime * 1000 < min) { boundary = true; return; }
+      if (known[it.sessionIdHex]) return;
+      if (sqbCollect_(batch, it, nick, roster.uidByNick[nick], roster) === 'foreign') batch.foreign[nick] = (batch.foreign[nick] || 0) + 1;
     });
-    if (boundary || items.length < SQB.SCAN_PAGE_SIZE) return 'ok';
+    if (boundary || items.length < SQB.SCAN_PAGE_SIZE) {
+      props.setProperty(key, JSON.stringify({ seasonFrom: seasonFrom, covered: history.until })); return 'ok';
+    }
+    page = page === 1 && resume > 1 ? resume : page + 1;
   }
-  return 'ok';
+  history.page = page; props.setProperty(key, JSON.stringify(history));
+  return 'budget';
 }
 
 function sqbKnownSessions_(ss) {
@@ -790,14 +770,14 @@ function sqbRollupSeasonIfNeeded_(ss) {
   if (sh && last) {
     const lr = sh.getLastRow();
     const data = lr > 1 ? sh.getRange(2, 1, lr - 1, SQB.HDR.length).getValues() : [];
-    const iSeason = SQB.HDR.indexOf('season');
     const iOurs   = SQB.HDR.indexOf('our_players');
     const iEnemy  = SQB.HDR.indexOf('enemy_clan');
 
     const byPlayer = {}, byEnemy = {};
     let closed = 0;
     data.forEach(function (r) {
-      if (String(r[iSeason]) !== last) return;
+      const ended = parseSnapTs_(r[SQB.HDR.indexOf('ended_utc')]);
+      if (!ended || seasonId_(ended) !== last) return;
       closed++;
       String(r[iOurs] || '').split(',').forEach(function (n) {
         n = n.trim(); if (n) byPlayer[n] = (byPlayer[n] || 0) + 1;
@@ -812,7 +792,7 @@ function sqbRollupSeasonIfNeeded_(ss) {
       ? rsh.getRange(2, 1, rsh.getLastRow() - 1, SQB.RATINGS_HDR.length).getValues() : [];
     let finalRatings = {};
     rData.forEach(function (r) {
-      if (String(r[4]) === last) finalRatings = sqbParseJson_(r[5]);
+      if (sqbRatingsSeason_(r) === last) finalRatings = sqbParseJson_(r[5]);
     });
 
     if (closed) {
@@ -830,14 +810,17 @@ function sqbRollupSeasonIfNeeded_(ss) {
 
       // Удаляем снизу вверх — иначе индексы поедут под собственной правкой.
       for (let i = data.length - 1; i >= 0; i--) {
-        if (String(data[i][iSeason]) === last) sh.deleteRow(i + 2);
+        const ended = parseSnapTs_(data[i][SQB.HDR.indexOf('ended_utc')]);
+        if (ended && seasonId_(ended) === last) sh.deleteRow(i + 2);
       }
       log_('sqbRollupSeasonIfNeeded_: сезон ' + last + ' свёрнут (' + closed +
            ' боёв, ' + Object.keys(byPlayer).length + ' игроков) и удалён из деталей');
     }
     // Рейтинги окон закрытого сезона нужны были только для итога выше.
     for (let i = rData.length - 1; i >= 0; i--) {
-      if (String(rData[i][4]) === last) rsh.deleteRow(i + 2);
+      const day = String(rData[i][1]), window = SQB_WINDOWS[String(rData[i][2])];
+      const at = window ? new Date(Date.parse(day + 'T00:00:00Z') + window.startMin * 60000) : parseSnapTs_(rData[i][0]);
+      if (at && seasonId_(at) === last) rsh.deleteRow(i + 2);
     }
   }
   sqbPruneClans_(ss);
@@ -1351,7 +1334,7 @@ function sqbSeasonBattles_(ss, season) {
   if (!sh || sh.getLastRow() < 2) return [];
   const H = SQB.HDR;
   return sh.getRange(2, 1, sh.getLastRow() - 1, H.length).getValues()
-    .filter(function (r) { return String(r[H.indexOf('season')]) === season; })
+    .filter(function (r) { const d = parseSnapTs_(r[H.indexOf('ended_utc')]); return d && seasonId_(d) === season; })
     .map(function (r) {
       const ended = parseSnapTs_(r[H.indexOf('ended_utc')]);
       return {
@@ -1412,14 +1395,20 @@ function sqbRatingByCycle_(ss) {
   return out;
 }
 
-// Рейтинги окон сезона: { 'дата|окно': { pre: {ник: р}, post: {ник: р} } }.
+// Старые строки могли иметь календарную метку: принадлежность задаёт окно, не время снимка.
+function sqbRatingsSeason_(r) {
+  const window = SQB_WINDOWS[String(r[2])];
+  const ms = Date.parse(String(r[1]) + 'T00:00:00Z');
+  return window && isFinite(ms) ? seasonId_(new Date(ms + window.startMin * 60000)) : String(r[4]);
+}
+
 function sqbWindowRatings_(ss, season, fillKeys) {
   const out = {};
   const sh = ss.getSheetByName(SQB.RATINGS);
   if (sh && sh.getLastRow() > 1) {
     sh.getRange(2, 1, sh.getLastRow() - 1, SQB.RATINGS_HDR.length).getValues()
       .forEach(function (r) {
-        if (String(r[4]) !== season) return;
+        if (sqbRatingsSeason_(r) !== season) return;
         const key = String(r[1]) + '|' + String(r[2]);
         if (!out[key]) out[key] = {};
         out[key][String(r[3])] = sqbParseJson_(r[5]);   // повтор фазы — берём позднюю
@@ -1568,7 +1557,7 @@ function sqbRebuildAnalytics_(ss) {
 
   const dayKeys = Object.keys(days).sort(function (a, b) { return sqbDayEndMs_(b) - sqbDayEndMs_(a); });
   const lastKey = dayKeys[0] || null;
-  const dayNo  = Math.floor((now - from) / 86400000) + 1;
+  const dayNo  = Math.min(Math.round((to - from) / 86400000), Math.floor((Date.parse(new Date(now.getTime() + 3 * 3600000).toISOString().slice(0, 10)) - Date.parse(from.toISOString().slice(0, 10))) / 86400000) + 1);
   const dayAll = Math.round((to - from) / 86400000);
   const fmtD = function (d) { return Utilities.formatDate(d, 'UTC', 'dd.MM.yyyy'); };
   const lastDay = new Date(to.getTime() - 86400000);
@@ -1586,7 +1575,7 @@ function sqbRebuildAnalytics_(ss) {
   const lastClanD = lastKey ? clanDelta(lastKey) : null;
   // Неделя БР меняется по дате МСК (UTC+3 круглый год): в 23:10 UTC в
   // Москве уже следующий день.
-  const week = schedOk ? sqbBrWeek_(sched, sqbDateKey_(new Date(now.getTime() + 3 * 3600000))) : null;
+  const week = schedOk ? sqbBrWeek_(sched, sqbDateKey_(new Date(now.getTime() + 3 * 3600000)), now) : null;
   const dm = function (iso) { return iso.substring(8, 10) + '.' + iso.substring(5, 7); };
   // Карточки стоят через колонку: ширины здесь общие с таблицей дней, и
   // узкие B, D, F заняты под перелив соседей слева. Порядок колонок:
@@ -1944,15 +1933,7 @@ function sqbWhoByCount_(who) {
 // первый пост правится в начале каждого. Discourse отдаёт тему JSON-ом
 // без входа; если нет — берём саму страницу, пост в ней есть целиком.
 //
-// Читаем, только пока нет расписания на текущий сезон, и не чаще раза в
-// сутки: после удачного чтения до конца сезона ходить незачем. Пост
-// пишет человек, поэтому разбор принимается, только если недели идут
-// подряд и покрывают сезон из строки «Сезон»; иначе остаётся прежнее.
-
-const SQB_BR_URLS = [
-  'https://forum.warthunder.ru/t/2509.json',
-  'https://forum.warthunder.ru/t/raspisanie-polkovyh-boyov-rotacziya-br-vnutri-sezonov/2509',
-];
+// До получения — часовой повтор, затем суточная проверка исправлений источника.
 
 function sqbBrSchedule_(ss) {
   const s = sqbParseJson_(getConfig_(ss, SQB.BR_SCHEDULE));
@@ -1960,75 +1941,17 @@ function sqbBrSchedule_(ss) {
 }
 
 function sqbEnsureBrSchedule_(ss, now) {
-  const have = sqbBrSchedule_(ss);
-  if (have && have.season === seasonId_(now)) return have;
-  const props = PropertiesService.getScriptProperties();
-  const today = sqbDateKey_(now);
-  if (props.getProperty(SQB.PROP_BR_TRY) === today) return have;
-  props.setProperty(SQB.PROP_BR_TRY, today);
-
-  for (let i = 0; i < SQB_BR_URLS.length; i++) {
-    let text = '';
-    try {
-      const res = UrlFetchApp.fetch(SQB_BR_URLS[i], { muteHttpExceptions: true });
-      if (res.getResponseCode() !== 200) continue;
-      text = res.getContentText();
-      if (i === 0) {
-        const j = JSON.parse(text);
-        text = (j.post_stream && j.post_stream.posts && j.post_stream.posts[0] && j.post_stream.posts[0].cooked) || '';
-      }
-    } catch (e) { continue; }
-    const s = sqbParseBrSchedule_(htmlTextLines_(text).join('\n'));
-    if (!s) continue;
-    if (s.season !== seasonId_(now)) {
-      log_('squadron: расписание БР на форуме — ещё за ' + s.season + ', жду обновления поста');
-      return have;
-    }
-    s.fetched = fmtTs_(now);
-    setConfig_(ss, SQB.BR_SCHEDULE, JSON.stringify(s));
-    log_('squadron: расписание БР ' + s.season + ' — ' + s.weeks.map(function (w) { return w.br; }).join(' → '));
-    return s;
-  }
-  log_('squadron: расписание БР не получено или не разобрано — остаётся прежнее');
-  return have;
+  const s = wtSqbScheduleRead_(now, sqbBrSchedule_(ss));
+  if (s) setConfig_(ss, SQB.BR_SCHEDULE, JSON.stringify(s));
+  return s;
 }
 
-// «Сезон 01.09.2026 — 31.10.2026» и строки «N неделя мах БР 14.7 (01.09 —
-// 07.09)», последняя — «До конца сезона …». В «мах» бывает и кириллица,
-// и латиница; тире — любое.
-function sqbParseBrSchedule_(text) {
-  const t = String(text || '');
-  const sm = t.match(/Сезон\s+(\d{2})\.(\d{2})\.(\d{4})\s*[—–-]\s*(\d{2})\.(\d{2})\.(\d{4})/);
-  if (!sm) return null;
-  const from = sm[3] + '-' + sm[2] + '-' + sm[1], to = sm[6] + '-' + sm[5] + '-' + sm[4];
-  const year = parseInt(sm[3], 10), startMonth = parseInt(sm[2], 10);
-  const iso = function (d, m) {
-    const y = parseInt(m, 10) < startMonth ? year + 1 : year;
-    return y + '-' + m + '-' + d;
-  };
-  const re = /(?:\d+\s*[- ]?\s*неделя|До конца сезона)[^\n(]*?[мm][аa][хx][^\n(\d]*?(\d+(?:[.,]\d+)?)\s*\((\d{2})\.(\d{2})\s*[—–-]\s*(\d{2})\.(\d{2})\)/gi;
-  const weeks = [];
-  let m;
-  while ((m = re.exec(t))) {
-    weeks.push({ from: iso(m[2], m[3]), to: iso(m[4], m[5]), br: m[1].replace(',', '.') });
-  }
-  if (!weeks.length || weeks[0].from !== from || weeks[weeks.length - 1].to !== to) return null;
-  for (let i = 1; i < weeks.length; i++) {
-    const next = new Date(Date.parse(weeks[i - 1].to + 'T00:00:00Z') + 86400000).toISOString().substring(0, 10);
-    if (weeks[i].from !== next) return null;
-  }
-  return { season: seasonId_(new Date(Date.parse(from + 'T12:00:00Z'))), from: from, to: to, weeks: weeks };
-}
+function sqbParseBrSchedule_(text) { return wtSqbScheduleParse_(text); }
 
 // БР на дату игрового дня («yyyy-mm-dd»). Неделя — по дате начала окна:
 // вечер 21.09 до 01:00 МСК 22.09 относится к неделе 21.09, как и сам день.
-function sqbBrWeek_(schedule, dateKey) {
-  if (!schedule) return null;
-  for (let i = 0; i < schedule.weeks.length; i++) {
-    const w = schedule.weeks[i];
-    if (dateKey >= w.from && dateKey <= w.to) return { br: w.br, from: w.from, to: w.to, next: schedule.weeks[i + 1] || null };
-  }
-  return null;
+function sqbBrWeek_(schedule, dateKey, now) {
+  return wtSqbScheduleWeek_(schedule, dateKey, !!now && !!schedule && seasonId_(now) === schedule.season);
 }
 
 // Рейтинг полка из страницы, которую снимок только что загрузил ради
@@ -2106,7 +2029,8 @@ function sqbDayEndMs_(dayKey) {
 
 // Сводка игрового дня из хроники и рейтингов окна. null — боёв не было.
 function sqbDayData_(ss, dayKey) {
-  const season = seasonId_(new Date(Date.parse(String(dayKey).split('|')[0] + 'T12:00:00Z')));
+  const parts = String(dayKey).split('|');
+  const season = seasonId_(new Date(Date.parse(parts[0] + 'T00:00:00Z') + ((SQB_WINDOWS[parts[1]] || SQB_WINDOWS.evening).startMin * 60000)));
   const battles = sqbSeasonBattles_(ss, season).filter(function (b) { return b.day && b.day.key === dayKey; });
   if (!battles.length) return null;
   const d = { key: dayKey, label: battles[0].day.label, n: battles.length, dur: 0, who: {}, vs: {},
@@ -2325,9 +2249,8 @@ function sqbSeasonLines_(ss, season) {
   });
   if (!finalR) { SQB_ROSTER_ = null; finalR = sqbRoster_(ss).ratings; }
 
-  const from = new Date(Date.parse(season.substring(0, 4) + '-' +
-    ('0' + ((parseInt(season.substring(5)) - 1) * 2 + 1)).slice(-2) + '-01T00:00:00Z'));
-  const to = new Date(seasonEnd_(from).getTime() - 86400000);
+  const range = wtSqbSeasonRange_(season);
+  const from = new Date(range.from), to = new Date(range.to - 86400000);
   const f = function (d) { return Utilities.formatDate(d, 'UTC', 'dd.MM'); };
 
   const lines = [];
@@ -2411,6 +2334,7 @@ function sqbLastDayKey_(ss) {
 function wtModule_squadron() {
   return {
     name: 'squadron', title: '⚔️ Полковые', version: SQUADRON_VERSION, order: 10,
+    seasonSchedule: { read: sqbBrSchedule_, write: function (ss, s) { setConfig_(ss, SQB.BR_SCHEDULE, JSON.stringify(s)); }, hook: sqbDailyHook_, changed: function (ss) { sqbRebuildAnalytics_(ss); } },
     menuTop: function (menu) { menu.addItem('🌙 Закрыть вечер (полковые)', 'sqbCloseEveningNow'); },
     menu: function (ui) { return squadronMenuItems_(ui.createMenu('⚔️ Полковые')); },
     installTriggers: squadronInstallTrigger_,

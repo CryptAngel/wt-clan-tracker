@@ -1,9 +1,5 @@
-// ═══════════════════════════════════════════════════════════════
-// WT CLAN TRACKER — wt_maintenance.gs
-// Хранение и чистка: компрессия Snapshots, purge ушедших, карантин,
-// диагностика границы цикла. Правила и их причины — docs/retention.md.
-// ═══════════════════════════════════════════════════════════════
-
+// Хранение и чистка: сжатие Snapshots, ушедшие, карантин, граница цикла.
+// Правила и их причины — docs/retention.md.
 
 const MAINT = {
   // Задержка обновления страницы Gaijin после границы цикла: 2–20 мин.
@@ -247,8 +243,7 @@ const MAINT_WINDOW_TAIL_MIN = 30;
 const MAINT_SLICE_FULL_SHARE = 0.8;   // полный — не меньше 80% строк самого полного снимка дня
 
 function maintSeasonStartMs_(ms) {
-  const d = new Date(ms);
-  return Date.UTC(d.getUTCFullYear(), Math.floor(d.getUTCMonth() / 2) * 2, 1);
+  return wtSqbSeasonRange_(wtSqbSeasonId_(new Date(ms))).from;
 }
 
 // Начало прошлого сезона полковых: с него хранятся дневные срезы, итоги
@@ -302,7 +297,7 @@ function snapshotAnchors_(data, nowMs) {
       mark(firstAfter(b, b + 7 * 86400000), 'сезон: после сброса');
     }
     const d = new Date(b);
-    b = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 2, 1);
+    b = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 2, 1, CONFIG.SQB_SEASON_START_HOUR_UTC);
   }
 
   // Дневные срезы и итоги окон — за текущий и прошлый сезон.
