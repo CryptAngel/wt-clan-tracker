@@ -153,8 +153,8 @@ console.log('\n== discordReconcile_');
     { discord_id: '9', name: 'Кто-то', link: 'manual', nick: 'Nick_42' },
     { discord_id: '10', name: 'Nick_42', link: 'auto', nick: 'Nick_42', wt_uid: '103' },
   ], [member('9', 'Кто-то'), member('10', 'Nick_42')]);
-  check(byId(res, '9').nick === 'Nick_42' && byId(res, '9').link === 'manual' && byId(res, '9').status === 'mismatch',
-    'ручная держит ник (имя не по правилу — mismatch)');
+  check(byId(res, '9').nick === 'Nick_42' && byId(res, '9').link === 'manual' && byId(res, '9').status === 'ok',
+    'ручная держит ник и подтверждает личность независимо от имени');
   check(byId(res, '10').link === '' && /перешёл/.test(byId(res, '10').note), 'auto уступила ручной');
 }
 {
@@ -216,8 +216,8 @@ console.log('\n== discordReconcile_');
   const r2 = p.call('discordReconcile_', acc, [member('22', 'Voltrix | Саша'), member('23', 'Owl 🔥')], {}, roster,
     new Date('2026-09-28T14:00:00Z'));
   const a = byId(r2, '22'), n = byId(r2, '23');
-  check(a.link === 'manual' && a.nick === 'Voltrix#5' && a.status === 'mismatch' && a.uid === '113646165' &&
-    /не по правилу/.test(a.note), 'принято → manual с UID, ⚠️ имя не по правилу: ' + JSON.stringify(a));
+  check(a.link === 'manual' && a.nick === 'Voltrix#5' && a.status === 'ok' && a.uid === '113646165' &&
+    !/не по правилу/.test(a.note), 'принято → manual с UID и обычным значком: ' + JSON.stringify(a));
   check(n.status === 'none' && n.nick === '' && !r2.hints.length, 'отказ → none, подсказок нет: ' + JSON.stringify(n));
 }
 {

@@ -1,6 +1,6 @@
 // Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
 // Настройки доступа и публикаций — docs/discord.md.
-const DISCORD_VERSION = '4.2.7';
+const DISCORD_VERSION = '4.2.8';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -884,8 +884,7 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
     r[DC.LINK] = ''; r[DC.NICK] = ''; r[DC.WT_UID] = '';
   });
 
-  // 6. Итоговые поля и статусы. ok — имя по правилу для своего ника; иначе
-  //    mismatch с пометкой, чего именно не хватает.
+  // Ручное подтверждение устанавливает личность независимо от оформления имени.
   const counts = {};
   rows.forEach(function (r, i) {
     const id = r[DC.DISCORD_ID];
@@ -904,7 +903,7 @@ function discordReconcile_(oldRows, members, rolesById, roster, now) {
         r[DC.NICK] = cn;
         r[DC.WT_UID] = roster.uidByNick[cn] || r[DC.WT_UID];
         const e = ev[i] || discordEvidence_(r[DC.NAME], index);
-        if (e.nick === cn && e.rank === DISCORD_RANK.rule) {
+        if (r[DC.LINK] === 'manual' || (e.nick === cn && e.rank === DISCORD_RANK.rule)) {
           status = 'ok';
         } else {
           status = 'mismatch';
@@ -1119,8 +1118,10 @@ function discordBadgeMap_(ss) {
   };
   discordReadRows_(sh).forEach(function (r) {
     if (!r[DC.LINK] || !r[DC.NICK]) return;
-    put(out.byUid, r[DC.WT_UID], r[DC.STATUS]);
-    put(out.byNick, r[DC.NICK], r[DC.STATUS]);
+    // Старый скан мог оставить предупреждение о формате уже подтверждённой связи.
+    const status = r[DC.LINK] === 'manual' && r[DC.STATUS] === 'mismatch' ? 'ok' : r[DC.STATUS];
+    put(out.byUid, r[DC.WT_UID], status);
+    put(out.byNick, r[DC.NICK], status);
   });
   out.scanAt = getConfig_(ss, DKEY.SCAN_AT) || '';
   const at = Date.parse(out.scanAt) || 0;
