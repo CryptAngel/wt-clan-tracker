@@ -1,0 +1,9 @@
+[
+  {"at":"2026-11-06T00:35:52Z","source":"own_clan_pages","object":"our-clan","code":404,"reason":"HTTP 404"},
+  {"at":"2026-11-06T00:36:20Z","source":"cdn","object":"sid-a","code":0,"reason":"Address unavailable"},
+  {"at":"2026-11-06T00:36:27Z","source":"cdn","object":"sid-b","code":0,"reason":"Address unavailable"},
+  {"at":"2026-11-06T00:36:34Z","source":"clan_pages","object":"clan-a","code":404,"reason":"HTTP 404"},
+  {"at":"2026-11-06T00:36:35Z","source":"clan_pages","object":"clan-b","code":404,"reason":"HTTP 404"},
+  {"at":"2026-11-06T00:36:37Z","source":"clan_pages","object":"clan-c","code":404,"reason":"HTTP 404"},
+  {"at":"2026-11-06T00:37:34Z","source":"firecrawl","object":"profile-a","code":429,"reason":"HTTP 429; retry after 10s"}
+]

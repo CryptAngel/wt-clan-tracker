@@ -1,53 +1,77 @@
 'use strict';
-const assert = require('assert');
-const vm = require('vm');
+const assert = require('assert'), vm = require('vm');
 const {load} = require('./harness');
-const p=load({secrets:'example'});
-assert.deepStrictEqual(p.loadErrors, []);
-const run=code=>vm.runInContext(code,p.ctx);
-const data=code=>JSON.parse(run(`JSON.stringify(${code})`));
-p.call('setup');
-run(`var ss=SpreadsheetApp.getActiveSpreadsheet();`);
-const classify=(source,code,reason,first)=>p.call('sqrSourceClass_',source,code,reason,first);
+const p=load({secrets:'example'}); assert.deepStrictEqual(p.loadErrors,[]); p.call('setup');
+const run=s=>vm.runInContext(s,p.ctx), data=s=>JSON.parse(run(`JSON.stringify(${s})`));
+const minute=60000, start=Date.parse('2026-11-06T00:00:00Z');
+const ss=run('SpreadsheetApp.getActiveSpreadsheet()');
+function observe(source,object,outcome,t,reason){ p.call('sqrSourceObserve_',ss,source,object,outcome,reason||outcome,new Date(start+t*minute)); }
+function state(source){ const value=run(`JSON.stringify(JSON.parse(PropertiesService.getScriptProperties().getProperty(SQR_SOURCE_PROP)||'{}')[${JSON.stringify(source)}])`);return value?JSON.parse(value):undefined; }
+function rows(){ const sh=ss.getSheetByName(run('SQR_SOURCE_SHEET')); return sh&&sh.getLastRow()>1?sh.getRange(2,1,sh.getLastRow()-1,8).getValues():[]; }
+const classify=(...args)=>p.call('sqrSourceClass_',...args);
 assert.strictEqual(classify('cdn',404,'',false),'part_end');
 assert.strictEqual(classify('cdn',404,'',true),'not_ready');
-assert.strictEqual(classify('clan_pages',404,''),'availability');
-assert.strictEqual(classify('cdn',0,'Address unavailable'),'availability');
+assert.strictEqual(classify('own_clan_pages',404,''),'availability');
 assert.strictEqual(classify('profiles',0,'no profile data'),'unknown');
-assert.strictEqual(classify('profiles',0,'no profile data https://login.gaijin.net/'),'availability');
-assert.strictEqual(classify('profile_provider',429,''),'rate_limit');
-assert.strictEqual(classify('cdn',503,''),'availability');
-run(`sqrSourceObserve_(ss,'cdn','a','not_ready','404',new Date('2026-11-07T00:00:00Z'));`);
-assert.strictEqual(run('ss.getSheetByName(SQR_SOURCE_SHEET)'), null, 'конец частей и свежий 404 не означают аварию');
-run(`sqrSourceObserve_(ss,'cdn','a','availability','Address unavailable',new Date('2026-11-07T00:01:00Z'));
-  sqrSourceObserve_(ss,'cdn','b','availability','timeout',new Date('2026-11-07T00:02:00Z'));`);
-assert.strictEqual(run('ss.getSheetByName(SQR_SOURCE_SHEET).getLastRow()'),2,'повтор состояния не создаёт переход');
-assert.strictEqual(data(`JSON.parse(PropertiesService.getScriptProperties().getProperty(SQR_SOURCE_PROP))`).cdn.since,'2026-11-07T00:01:00.000Z');
-run(`sqrSourceObserve_(ss,'cdn','a','unknown','нет подробностей',new Date('2026-11-07T00:03:00Z'));`);
-assert.strictEqual(data(`JSON.parse(PropertiesService.getScriptProperties().getProperty(SQR_SOURCE_PROP))`).cdn.state,'unavailable','неизвестный ответ не закрывает сбой');
-run(`sqrSourceObserve_(ss,'cdn','a','success','HTTP 206',new Date('2026-11-07T00:06:00Z'));`);
-const closed=data('ss.getSheetByName(SQR_SOURCE_SHEET).getRange(3,1,1,7).getValues()')[0];
-assert.deepStrictEqual(closed.slice(0,5),['cdn','unavailable','available','2026-11-07T00:01:00.000Z','2026-11-07T00:06:00.000Z']);
-assert(run('systemSheets_().indexOf(SQR_SOURCE_SHEET) >= 0'));
-assert(!run('SQR_SOURCE_PROP').startsWith('SQR_'),'старые очистители состояния не затрагивают новый ключ');
-const minute=60000;
-const rows=[
- ['cdn','unknown','unavailable',new Date(0).toISOString(),new Date(0).toISOString()],
- ['clan_pages','unknown','unavailable',new Date(2*minute).toISOString(),new Date(2*minute).toISOString()],
- ['cdn','unavailable','available',new Date(0).toISOString(),new Date(5*minute).toISOString()],
- ['clan_pages','unavailable','available',new Date(2*minute).toISOString(),new Date(8*minute).toISOString()]
-];
-const intervals=p.call('sqrSourceIntervals_',rows,0,10*minute);
-assert.strictEqual(intervals.degraded_min,8,'перекрывающиеся аварии не складываются');
-assert.deepStrictEqual(JSON.parse(JSON.stringify(intervals.sources)),{cdn:5,clan_pages:6});
-assert.strictEqual(intervals.history_complete,false,'отсутствие истории не означает здоровые сутки');
-assert.strictEqual(p.call('sqrSourceIntervals_',rows.slice(0,2),0,10*minute).degraded_min,10,'открытые интервалы доходят до конца замера');
-const all=['cdn','clan_pages','profiles','replay_api'].map(s=>[s,'unknown','available',new Date(0).toISOString(),new Date(0).toISOString()]);
-assert.strictEqual(p.call('sqrSourceIntervals_',all,minute,10*minute).history_complete,true);
-run(`var savedResult={ok:false,error:'HTTP 404'};
-  var identity=sqrSourceResult_(ss,'clan_pages','other',savedResult)===savedResult;
-  var originalSheet=sqrSheet_; sqrSheet_=function(){throw new Error('storage failed');};
-  var unaffected=sqrSourceResult_(ss,'replay_api','player',{ok:true}); sqrSheet_=originalSheet;`);
-assert.strictEqual(run('identity'),true,'результат запроса не меняется');
-assert.strictEqual(run('unaffected.ok'),true,'ошибка журнала не ломает запрос');
-console.log('Состояния источников: классы ошибок, переходы, сохранение, служебный лист, объединение интервалов и неизвестная история — OK');
+assert.strictEqual(classify('profiles',0,'no profile data login.gaijin.net'),'availability');
+assert.strictEqual(classify('replay_api',401,''),'auth');
+assert.strictEqual(classify('replay_api',0,'Invalid JSON response'),'unknown');
+observe('clan_pages','baseline','success',0);
+const baseline=rows().length;
+for(let i=0;i<10;i++){observe('clan_pages','missing'+i,'availability',i+1);observe('clan_pages','good'+i,'success',i+1.1);}
+assert.strictEqual(rows().length,baseline,'чередование 404/200 не пишет переходы');
+assert.strictEqual(p.call('sqrSourceIntervals_',rows(),start,start+20*minute,['clan_pages']).degraded_min,0);
+observe('clan_pages','unknown','unknown',20);
+assert.strictEqual(state('clan_pages').state,'available');
+assert.strictEqual(rows().length,baseline);
+assert.strictEqual(p.call('sqrSourceIntervals_',rows(),start,start+21*minute,['clan_pages']).history_complete,true,'unknown не отменяет подтверждённую историю');
+observe('clan_pages','a','availability',21);observe('clan_pages','b','availability',22);observe('clan_pages','c','availability',23);
+assert.strictEqual(state('clan_pages').since,new Date(start+21*minute).toISOString());
+assert.strictEqual(rows().at(-1)[7],new Date(start+23*minute).toISOString(),'подтверждение хранится отдельно');
+observe('clan_pages','a','success',24);observe('clan_pages','a','success',25);
+assert.strictEqual(state('clan_pages').state,'unavailable','один успешный объект недостаточен');
+observe('clan_pages','b','success',26);assert.strictEqual(state('clan_pages').state,'available');
+observe('own_clan_pages','our','success',0);
+observe('own_clan_pages','our','availability',1);observe('own_clan_pages','our','availability',31);observe('own_clan_pages','our','availability',61);
+assert.strictEqual(state('own_clan_pages').state,'unavailable','три редких чтения за час подтверждают сбой');
+assert.strictEqual(state('own_clan_pages').since,new Date(start+minute).toISOString());
+observe('clan_pages','other','success',62);assert.strictEqual(state('own_clan_pages').state,'unavailable');
+observe('own_clan_pages','our','unknown',63);assert.strictEqual(state('own_clan_pages').state,'unavailable');
+observe('own_clan_pages','our','success',65);assert.strictEqual(state('own_clan_pages').state,'available');
+observe('cdn','sid-a','availability',30,'Address unavailable');assert.notStrictEqual(state('cdn').state,'unavailable');
+observe('cdn','sid-a','availability',30.1,'Address unavailable');assert.strictEqual(state('cdn').state,'unavailable');
+observe('cdn','sid-a','part_end',31);assert.strictEqual(state('cdn').state,'unavailable');
+observe('cdn','sid-a','success',32);observe('cdn','sid-b','success',33);assert.strictEqual(state('cdn').state,'available');
+observe('firecrawl','profile-a','rate_limit',31,'HTTP 429');assert.strictEqual(state('firecrawl').state,'unavailable');
+assert.strictEqual(state('profiles'),undefined,'429 провайдера не объявляет сайт профилей сломанным');
+const actual=p.call('sqrSourceIntervals_',rows(),start,start+66*minute,['own_clan_pages','clan_pages','cdn','firecrawl']);
+assert.strictEqual(actual.degraded_min,65,'объединение реальных строк: [1,65] и [31,66]');
+assert.strictEqual(actual.sources.own_clan_pages,64);
+const rules=data('SQR_SOURCE_RULES'),steps=data('SQR_STEP_SOURCES'),local=['archive','discord','roster_cache','snapshots'];
+for(const sources of Object.values(steps)) for(const s of sources) assert(s in rules||local.includes(s),s);
+for(let i=0;i<1000;i++) observe('profiles','obj-'+i,'availability',100+i/100);
+assert(state('profiles').failures.length<=6);
+assert(Buffer.byteLength(run('PropertiesService.getScriptProperties().getProperty(SQR_SOURCE_PROP)'))<7500);
+const clanBefore=rows().filter(r=>r[0]==='clan_pages').length;
+p.call('sqrSourcePrune_',ss,new Date('2027-03-01T00:00:00Z'),{clan_pages:start+21*minute});
+assert.strictEqual(rows().filter(r=>r[0]==='clan_pages').length,clanBefore,'границы, нужные восстановлению, сохраняются');
+p.call('sqrSourcePrune_',ss,new Date('2027-03-01T00:00:00Z'));
+assert(rows().some(r=>r[0]==='profiles'&&r[2]==='unavailable'),'открытый интервал не удалён');
+assert.strictEqual(rows().filter(r=>r[0]==='clan_pages').length,1,'старые закрытые переходы удалены, последняя граница сохранена');
+run(`var originalSheet=sqrSheet_; sqrSheet_=function(){throw new Error('storage failed');};`);
+assert.doesNotThrow(()=>observe('scraperapi','x','rate_limit',120));run('sqrSheet_=originalSheet');
+console.log('Пороги, редкая наша страница, восстановление, unknown, bounded storage и объединение реальных интервалов — OK');
+
+// Времена и ошибки из журнала 06.11, объекты обезличены. Успехи не выдумываем.
+const q=load({secrets:'example'});q.call('setup');const qr=s=>vm.runInContext(s,q.ctx), qs=qr('SpreadsheetApp.getActiveSpreadsheet()');
+for(const e of require('./fixtures/source-20261106.json')){
+ const outcome=q.call('sqrSourceClass_',e.source,e.code,e.reason,true);
+ q.call('sqrSourceObserve_',qs,e.source,e.object,outcome,e.reason,new Date(e.at));
+}
+const journal=qs.getSheetByName(qr('SQR_SOURCE_SHEET'));
+const observed=journal.getRange(2,1,journal.getLastRow()-1,8).getValues();
+const historical=q.call('sqrSourceIntervals_',observed,Date.parse('2026-11-06T00:35:00Z'),Date.parse('2026-11-06T00:38:00Z'));
+assert(Math.abs(historical.degraded_min-100/60)<1e-9);
+assert.strictEqual(historical.sources.own_clan_pages,undefined,'одного реального 404 недостаточно');
+assert.strictEqual(historical.history_complete,false,'фрагмент журнала не доказывает здоровье суток');
+console.log('Обезличенная последовательность 06.11: открытый общий интервал 00:36:20–00:38:00 UTC — OK');
