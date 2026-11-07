@@ -818,7 +818,9 @@ function runClanSnapshotLight_() {
   if (!lock.tryLock(10000)) return { ok: false, reason: 'замок занят' };
   try {
     const members = fetchClanPage_();
-    if (!validateMembers_(members)) return { ok: false, reason: 'страница полка не прочитана' };
+    if (!validateMembers_(members)) return { ok: false, reason: 'страница полка не прочитана',
+      sourceResult: { ok: false, httpStatus: CLAN_PAGE_RESULT_ && CLAN_PAGE_RESULT_.httpStatus || 0,
+        reason: CLAN_PAGE_RESULT_ && CLAN_PAGE_RESULT_.reason || 'ростер не распознан' } };
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const ratings = {};
     members.forEach(m => { ratings[m.nick] = parseInt(m.clanRating) || 0; });

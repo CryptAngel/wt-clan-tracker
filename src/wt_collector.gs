@@ -210,28 +210,36 @@ function proxyBatchFailed_(size) {
 
 //  Диспетчер по сервису ключа.
 function proxyFetch_(nick, entry) {
+  let r;
   switch (entry.service) {
-    case 'firecrawl':  return fetchProfileFirecrawl_(nick, entry);
-    case 'scraperapi': return fetchProfileScraperApi_(nick, entry);
+    case 'firecrawl':  r = fetchProfileFirecrawl_(nick, entry); break;
+    case 'scraperapi': r = fetchProfileScraperApi_(nick, entry); break;
     default:
       log_('proxy: у ключа #' + entry.id + ' неизвестный сервис: ' + entry.service);
       return { ok:false, status:'\u274c' };
   }
+  r = r || { ok:false, status:'\u26a0\ufe0f' };
+  r.provider = entry.service;
+  return r;
 }
 
 // Точка входа коллектора на одного игрока.
 // Единственная причина сменить ключ прямо здесь — прямая улика в ответе.
 // Всё остальное решается на уровне батча (proxyBatchFailed_).
-function proxyFetchProfile_(nick) {
-  const entry = proxyCurrent_();
+function proxyFetchProfile_(nick, options) {
+  let entry = proxyCurrent_();
+  const allowed = function (e) { return e && (!options || !options.allowedServices || options.allowedServices.indexOf(e.service) >= 0); };
+  if (entry && !allowed(entry)) entry = proxyPool_().filter(function (e) { return allowed(e) && !proxyBurned_(e.id); })[0];
   if (!entry) return { ok:false, status:'\ud83d\udd11' };
+  if (options && options.allowedServices && entry.id !== proxyActiveId_()) proxySetActive_(entry.id);
 
   const r = proxyFetch_(nick, entry);
   if (r.ok) return r;
+  if (options && options.stopOnRateLimit && r.httpStatus === 429) return r;
 
   if (r.keyFault === 'quota' || r.keyFault === 'auth') {
     const nx = proxyAdvance_(r.keyFault);
-    if (!nx) return { ok:false, status:'\ud83d\udd11' };
+    if (!allowed(nx)) return r;
     return proxyFetch_(nick, nx);
   }
   return r;
@@ -593,9 +601,11 @@ function stopProfBatchTrigger_() {
 // Рейтинг и активность нашего полка из последней загрузки страницы в этом
 // выполнении — снимок читает его после fetchClanPage_ (wt_squadron.gs).
 var CLAN_PAGE_META_ = null;
+var CLAN_PAGE_RESULT_ = null;
 
 function fetchClanPage_() {
   const r = fetchClanHtml_((typeof clanUrl_ === 'function') ? clanUrl_() : CONFIG.CLAN_URL);
+  CLAN_PAGE_RESULT_ = { ok: r.ok, httpStatus: r.httpStatus || 0, reason: r.error || '' };
   if (!r.ok) { log_('fetchClanPage_: ' + r.error); return null; }
   CLAN_PAGE_META_ = parseClanRating_(r.html);
   const t = parseClanTitle_(r.html);
@@ -662,8 +672,8 @@ function fetchClanHtml_(url) {
         'Accept-Language': 'en-US,en;q=0.9',
       }
     });
-    if (res.getResponseCode() !== 200) return { ok:false, error: 'HTTP ' + res.getResponseCode() };
-    return { ok:true, html: res.getContentText() };
+    if (res.getResponseCode() !== 200) return { ok:false, httpStatus: res.getResponseCode(), error: 'HTTP ' + res.getResponseCode() };
+    return { ok:true, httpStatus: 200, html: res.getContentText() };
   } catch (e) {
     return { ok:false, error: String(e) };
   }
@@ -713,8 +723,19 @@ function parseClanHTML_(html) {
 // Точка входа коллектора. Выбор сервиса и ключа — секция 0 этого файла:
 // ключи обоих сервисов лежат в одном пуле, ротация идёт по правилу
 // «два промаха подряд → проба соседним ключом на том же игроке».
-function fetchPlayerProfile_(nick) {
-  return proxyFetchProfile_(nick);
+function fetchPlayerProfile_(nick, options) {
+  return proxyFetchProfile_(nick, options);
+}
+
+function profileRetryAfter_(response, body) {
+  const headers = typeof response.getAllHeaders === 'function' ? response.getAllHeaders() : {};
+  const key = Object.keys(headers).filter(function (k) { return k.toLowerCase() === 'retry-after'; })[0];
+  const value = key ? String(headers[key]) : '';
+  if (/^\d+(\.\d+)?$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  if (isFinite(date)) return Math.max(0, date - Date.now());
+  const match = String(body || '').match(/retry after\s+(\d+(?:\.\d+)?)\s*s/i);
+  return match ? Number(match[1]) * 1000 : 0;
 }
 
 // Firecrawl API v2 — markdown format.
@@ -752,7 +773,7 @@ function fetchProfileFirecrawl_(nick, keyEntry) {
       const fault = classifyProxyFailure_('firecrawl', code, body);
       log_('Firecrawl HTTP ' + code + tag + ' for ' + nick + ' | ' + (fault || 'no-verdict') +
            ' | ' + body.substring(0, 200).replace(/\n/g, ' '));
-      return { ok:false, status:'\u26a0\ufe0f', keyFault: fault };
+      return { ok:false, status:'\u26a0\ufe0f', keyFault: fault, httpStatus: code, reason: 'HTTP ' + code, retryAfterMs: profileRetryAfter_(res, body) };
     }
 
     let json;
@@ -772,15 +793,16 @@ function fetchProfileFirecrawl_(nick, keyEntry) {
       // Страница пришла, профиля в ней нет — ключ отработал, виноват не он.
       log_('Firecrawl: no profile data for ' + nick + tag +
            ' | snippet: ' + md.substring(0, 150).replace(/\n/g,' '));
-      return { ok:false, status:'\u26a0\ufe0f' };
+      return { ok:false, status:'\u26a0\ufe0f', httpStatus: 200, reason: /login\.gaijin\.|sign in.*gaijin|gaijin.*sign in/i.test(md) ? 'login.gaijin.net: login wall' : 'no profile data' };
     }
 
     const out = parsePlayerProfileMd_(md);
+    out.httpStatus = 200;
     out.raw = md;   // полк игрока парсер не извлекает; сырой текст — для диагностики
     return out;
   } catch (e) {
     log_('Firecrawl error for ' + nick + tag + ': ' + e);
-    return { ok:false, status:'\u26a0\ufe0f' };
+    return { ok:false, status:'\u26a0\ufe0f', reason: String(e && e.message || e) };
   }
 }
 
@@ -800,19 +822,20 @@ function fetchProfileScraperApi_(nick, keyEntry) {
       const fault = classifyProxyFailure_('scraperapi', code, body);
       log_('ScraperAPI HTTP ' + code + tag + ' for ' + nick + ' | ' + (fault || 'no-verdict') +
            ' | ' + body.substring(0, 200).replace(/\n/g, ' '));
-      return { ok:false, status:'\u26a0\ufe0f', keyFault: fault };
+      return { ok:false, status:'\u26a0\ufe0f', keyFault: fault, httpStatus: code, reason: 'HTTP ' + code, retryAfterMs: profileRetryAfter_(res, body) };
     }
     const html = res.getContentText();
     if (!html.includes('user-stat__list')) {
       log_('ScraperAPI: no profile structure for ' + nick + tag);
-      return { ok:false, status:'\u26a0\ufe0f' };
+      return { ok:false, status:'\u26a0\ufe0f', httpStatus: 200, reason: /login\.gaijin\.|sign in.*gaijin|gaijin.*sign in/i.test(html) ? 'login.gaijin.net: login wall' : 'no profile data' };
     }
     const out = parsePlayerProfileHtml_(html);
+    if (out) out.httpStatus = 200;
     if (out && out.ok) out.raw = html;
     return out;
   } catch (e) {
     log_('ScraperAPI error for ' + nick + tag + ': ' + e);
-    return { ok:false, status:'\u26a0\ufe0f' };
+    return { ok:false, status:'\u26a0\ufe0f', reason: String(e && e.message || e) };
   }
 }
 
