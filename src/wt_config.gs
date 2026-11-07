@@ -1,6 +1,6 @@
 // Версия и настройки кода; переопределения — в ⚙️ Config, секреты — в wt_secrets.gs.
 // Растёт при изменении ядра — вместе с git-тегом и записью в CHANGELOG.md.
-const VERSION = '4.2.9';
+const VERSION = '4.2.10';
 
 const CONFIG = {
   SQB_IDLE_TICK_MAX_MS: 60000,

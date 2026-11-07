@@ -227,11 +227,24 @@ function proxyFetch_(nick, entry) {
 // Единственная причина сменить ключ прямо здесь — прямая улика в ответе.
 // Всё остальное решается на уровне батча (proxyBatchFailed_).
 function proxyFetchProfile_(nick, options) {
-  let entry = proxyCurrent_();
-  const allowed = function (e) { return e && (!options || !options.allowedServices || options.allowedServices.indexOf(e.service) >= 0); };
-  if (entry && !allowed(entry)) entry = proxyPool_().filter(function (e) { return allowed(e) && !proxyBurned_(e.id); })[0];
+  if (options && options.allowedServices) {
+    const active = proxyActiveId_();
+    const pool = proxyPool_().filter(function (e) { return options.allowedServices.indexOf(e.service) >= 0 && !proxyBurned_(e.id); });
+    pool.sort(function (a, b) { return Number(b.id === active) - Number(a.id === active); });
+    let last = null;
+    for (let i = 0; i < Math.min(2, pool.length); i++) {
+      const r = proxyFetch_(nick, pool[i]);
+      last = r;
+      if (r.ok || (options.stopOnRateLimit && r.httpStatus === 429)) return r;
+      if (r.keyFault !== 'quota' && r.keyFault !== 'auth') return r;
+      // Ограниченный проход охлаждает использованный ключ, но не меняет общий выбор.
+      proxyBurn_(pool[i].id, r.keyFault);
+    }
+    if (last && pool.some(function (e) { return !proxyBurned_(e.id); })) return Object.assign({}, last, { deferred: true });
+    return { ok:false, status:'\ud83d\udd11', deferred:true };
+  }
+  const entry = proxyCurrent_();
   if (!entry) return { ok:false, status:'\ud83d\udd11' };
-  if (options && options.allowedServices && entry.id !== proxyActiveId_()) proxySetActive_(entry.id);
 
   const r = proxyFetch_(nick, entry);
   if (r.ok) return r;
@@ -239,7 +252,7 @@ function proxyFetchProfile_(nick, options) {
 
   if (r.keyFault === 'quota' || r.keyFault === 'auth') {
     const nx = proxyAdvance_(r.keyFault);
-    if (!allowed(nx)) return r;
+    if (!nx) return { ok:false, status:'\ud83d\udd11' };
     return proxyFetch_(nick, nx);
   }
   return r;

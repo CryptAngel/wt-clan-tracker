@@ -16,7 +16,7 @@ var ss=SpreadsheetApp.getActiveSpreadsheet();
 proxyCurrent_=()=>({id:1,service:'firecrawl',key:'test'});
 proxyPool_=()=>[{id:1,service:'firecrawl',key:'test'},{id:2,service:'scraperapi',key:'test'}];
 proxyBurned_=()=>false;
-var ctx=sqroContext_(ss,clock+60000);sqroProbe_(ctx,'profile-a');`);
+var ctx=sqroContext_(ss,clock+300000);sqroProbe_(ctx,'profile-a');`);
 assert.strictEqual(calls.filter(u=>u.includes('firecrawl')).length,1);
 assert.strictEqual(run('ctx.probesToday'),0,'429 не расходует бюджет проб');
 assert.strictEqual(run('ctx.negative["profile-a"]'),undefined,'429 не исключает ник на неделю');
