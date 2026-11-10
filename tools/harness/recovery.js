@@ -20,6 +20,8 @@ sqrRecoverySeed_(ss,st,now);`);
 assert.strictEqual(run('ss.getSheetByName(SQRT.SHEET).getLastRow()'),run('count')+1,'повторный seed не дублирует задачи');
 assert(run(`!!ctx.rows['identify:late']`),'поздно дописанный старый день в конце архива найден');
 assert.strictEqual(data(`ctx.rows['identify:old'].sources`).clan_pages,'2026-11-06T00:00:00.000Z');
+run(`sqrTaskPut_(ctx,'identify','old','unchanged',now,ctx.rows['identify:old'].progress,{profiles:'2026-11-07T00:00:00Z'});sqrTasksFlush_(ctx);`);
+assert.strictEqual(data(`ctx.rows['identify:old'].sources`).profiles,'2026-11-07T00:00:00Z','новые ссылки на сбой сохраняются и без смены входных данных');
 assert(run('systemSheets_().includes(SQRT.SHEET)'));
 run(`var psh=sqrSheet_(ss,SQR.PLAYERS,SQR.PLAYERS_HDR);
 var people=Array.from({length:8},(_,i)=>({session_id:'old',day:'2026-11-07|evening',side:'enemy',nick:'enemy-'+i,uid:String(i+100)}));
@@ -56,7 +58,9 @@ assert.strictEqual(run(`ctx.rows['audit:2026-11-10|evening'].next_utc`),'2026-11
 run(`var retry=sqrSheet_(ss,SQR_RETRY_SHEET,SQR_RETRY_HDR);
 retry.getRange(2,1,2,6).setValues([['network',6,now.toISOString(),'CDN недоступен: Address unavailable',now.toISOString(),'final'],
 ['semantic',6,now.toISOString(),'нет победителя',now.toISOString(),'final']]);
-PropertiesService.getScriptProperties().setProperty(SQR_SOURCE_PROP,JSON.stringify({cdn:{state:'available',since:now.toISOString()}}));
+PropertiesService.getScriptProperties().setProperty(SQR_SOURCE_PROP,JSON.stringify({cdn:{state:'available',since:new Date(clock-3600000).toISOString()}}));`);
+assert.strictEqual(run('sqrRecoveryReplayReset_(ss,now)'),0,'старый успех до ошибки не доказывает восстановление');
+run(`PropertiesService.getScriptProperties().setProperty(SQR_SOURCE_PROP,JSON.stringify({cdn:{state:'available',since:now.toISOString()}}));
 var reset=sqrRecoveryReplayReset_(ss,now);`);
 assert.strictEqual(run('reset'),1);assert.strictEqual(run(`sqrRetryRows_(ss).find(r=>r.sid==='network').attempts`),0);
 run(`sqrRetryPut_(ss,'network','нет итогов',now);retry.getRange(2,6).setValue('final');`);
