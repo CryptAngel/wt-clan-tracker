@@ -357,6 +357,18 @@ function runProfileFetch() {
 
     log_('runProfileFetch: cycle shift ' + lastCycle + '→' + currentCycle);
 
+    const props = PropertiesService.getScriptProperties();
+    let queued = []; try { queued = JSON.parse(props.getProperty('PROF_NICKS') || '[]'); } catch (e) {}
+    if (props.getProperty('PROF_TARGET_CYCLE') === String(currentCycle) &&
+        queued.length > (parseInt(props.getProperty('PROF_INDEX')) || 0)) {
+      // Пауза может пережить суточный старт: повтор начала сдвинул бы C0/C1/C2 дважды.
+      stopProfBatchTrigger_();
+      ScriptApp.newTrigger('runProfileFetchBatch').timeBased().everyMinutes(5).create();
+      log_('runProfileFetch: продолжаем незавершённый пакет текущего цикла');
+      runProfileFetchBatch();
+      return;
+    }
+
     const nicks = getLatestNicks_(ss);
     if (!nicks.length) { log_('runProfileFetch: no members in Snapshots'); return; }
 
@@ -384,12 +396,40 @@ function runProfileFetch() {
   }
 }
 
+const PROF_GUARD_KEY = 'WT_PROFILE_BATCH_GUARD_V1';
+function profileBatchGuard_() {
+  try { return JSON.parse(PropertiesService.getScriptProperties().getProperty(PROF_GUARD_KEY) || '{}'); }
+  catch (e) { return {}; }
+}
+
+function profileBatchObserve_(r, nick) {
+  const props = PropertiesService.getScriptProperties(), state = profileBatchGuard_();
+  if (r && r.ok) { props.deleteProperty(PROF_GUARD_KEY); return false; }
+  const reason = String(r && r.reason || ''), code = Number(r && r.httpStatus) || 0;
+  const unavailable = code === 429 || code >= 500 || /login wall|Address unavailable|timed? ?out|timeout|network/i.test(reason);
+  const ambiguous = /no profile data/i.test(reason);
+  if (!unavailable && !ambiguous) return false;
+  state.objects = (state.objects || []).filter(function (x) { return x !== nick; }).concat([nick]).slice(-3);
+  if (unavailable || state.objects.length >= 3) {
+    const delay = code === 429 && r.retryAfterMs > 0 ? r.retryAfterMs :
+      Math.min(CONFIG.PROFILE_FAILURE_MAX_PAUSE_MS, Math.max(CONFIG.PROFILE_FAILURE_PAUSE_MS, (state.delay || 0) * 2));
+    state.delay = delay; state.until = Date.now() + delay;
+    // Не сохраняем тело ответа, URL или ключи в состоянии/журнале.
+    state.reason = code === 429 ? 'HTTP 429' : unavailable ? 'источник недоступен' : 'три неоднозначных профиля';
+    log_('profile defer: ' + state.reason + ', до ' + new Date(state.until).toISOString());
+  }
+  props.setProperty(PROF_GUARD_KEY, JSON.stringify(state));
+  return state.until > Date.now();
+}
+
 /**
  * Processes one batch of CONFIG.PROF_BATCH_SIZE profiles.
  * Called every 5 min by trigger AND once directly by runProfileFetch.
  * Self-destructs the trigger when all players are processed.
  */
 function runProfileFetchBatch() {
+  const pause = profileBatchGuard_();
+  if (pause.until > Date.now()) { log_('runProfileFetchBatch: пауза источника до ' + new Date(pause.until).toISOString()); return; }
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) {
     log_('runProfileFetchBatch: locked, will retry next trigger');
@@ -397,6 +437,7 @@ function runProfileFetchBatch() {
   }
   try {
     const props     = PropertiesService.getScriptProperties();
+    if (profileBatchGuard_().until > Date.now()) return;
     const nicksJson = props.getProperty('PROF_NICKS');
 
     if (!nicksJson) {
@@ -423,7 +464,7 @@ function runProfileFetchBatch() {
          + (isCycleShift ? ' [cycle shift]' : ''));
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const processedCount = fetchAndUpdateActivityLog_(ss, batch, new Date(), isCycleShift, CONFIG.BATCH_TIME_BUDGET_MS);
+    const processedCount = fetchAndUpdateActivityLog_(ss, batch, new Date(), isCycleShift, CONFIG.BATCH_TIME_BUDGET_MS, true);
 
     // Батч не сдвинулся и живых ключей не осталось — дальше триггер будет
     // молотить вхолостую каждые 5 минут. Останавливаемся с записью в лог.
@@ -948,7 +989,7 @@ function extractStatList_(html, tabClass) {
 // берёт тех же игроков уже на новом ключе.
 // Возвращает количество ОБРАБОТАННЫХ игроков (успех или нет) — им
 // вызывающая сторона двигает PROF_INDEX / INIT_INDEX.
-function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs) {
+function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs, guarded) {
   migrateActivityLogSchema_(ss); // self-heal — cheap no-op once already migrated
   const sheet   = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const lastRow = sheet.getLastRow();
@@ -965,6 +1006,7 @@ function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs)
   const outOfTime  = function () { return maxDurationMs && (Date.now() - startedAt) > maxDurationMs; };
   const result     = {};   // ник → профиль
   const attempted  = [];
+  let sourcePaused = false;
 
   // ── Проход 1 ──────────────────────────────────────────────────
   for (let i = 0; i < nicks.length; i++) {
@@ -975,6 +1017,7 @@ function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs)
     }
     const nick = nicks[i];
     result[nick] = fetchPlayerProfile_(nick);
+    if (guarded && profileBatchObserve_(result[nick], nick)) { sourcePaused = true; break; }
     attempted.push(nick);
     if (i < nicks.length - 1) Utilities.sleep(CONFIG.PROFILE_DELAY_MS);
   }
@@ -983,16 +1026,24 @@ function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs)
 
   // ── Проход 2: ретрай по промахам, одна попытка ────────────────
   const failed = attempted.filter(function (n) { return !(result[n] && result[n].ok); });
-  if (failed.length) {
+  if (failed.length && !sourcePaused) {
     log_('fetchAndUpdateActivityLog_: ретрай ' + failed.length + ' из ' + attempted.length);
     for (let j = 0; j < failed.length; j++) {
       if (outOfTime()) { log_('ретрай прерван по времени на ' + j + '/' + failed.length); break; }
       const r = fetchPlayerProfile_(failed[j]);
+      if (guarded && profileBatchObserve_(r, failed[j])) { sourcePaused = true; break; }
       if (r && r.ok) result[failed[j]] = r;   // промах второго прохода первый не портит
       if (j < failed.length - 1) Utilities.sleep(CONFIG.PROFILE_DELAY_MS);
     }
   }
 
+  // При паузе сохраняем только непрерывный успешный префикс: курсор не
+  // должен перепрыгнуть ошибки, а C0/C1/C2 нельзя сдвинуть повторно.
+  if (sourcePaused) {
+    const firstFailed = attempted.findIndex(function (n) { return !(result[n] && result[n].ok); });
+    if (firstFailed >= 0) attempted.splice(firstFailed);
+    if (!attempted.length) return 0;
+  }
   const okCount = attempted.filter(function (n) { return result[n] && result[n].ok; }).length;
 
   // ── Мёртвый батч: никто не открылся дважды ────────────────────
@@ -1000,7 +1051,7 @@ function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs)
   // ключе. Строки со статусом ⚠️ здесь были бы ложным свидетельством:
   // данные не «не изменились», их просто не удалось прочитать.
   if (okCount === 0) {
-    proxyBatchFailed_(attempted.length);
+    if (!sourcePaused) proxyBatchFailed_(attempted.length);
     return 0;
   }
 

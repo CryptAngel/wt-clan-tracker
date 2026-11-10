@@ -1,6 +1,6 @@
 // Версия и настройки кода; переопределения — в ⚙️ Config, секреты — в wt_secrets.gs.
 // Растёт при изменении ядра — вместе с git-тегом и записью в CHANGELOG.md.
-const VERSION = '4.2.10';
+const VERSION = '4.2.11';
 
 const CONFIG = {
   SQB_IDLE_TICK_MAX_MS: 60000,
@@ -66,6 +66,8 @@ const CONFIG = {
   // 20 players × ~10s avg (Firecrawl + delay) = ~200s — safe margin.
   // Profile fetch runs once per cycle — see runProfileFetch isCycleShift gate.
   PROF_BATCH_SIZE:   20,
+  PROFILE_FAILURE_PAUSE_MS: 30 * 60000,
+  PROFILE_FAILURE_MAX_PAUSE_MS: 4 * 3600000,
 
   // ── Replay API — Signal 2 for last_seen, also powers Player Detail battle counts ──
   // Requires manually-refreshed cookies (session expires after days/weeks),
