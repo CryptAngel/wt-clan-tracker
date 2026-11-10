@@ -1,0 +1,46 @@
+'use strict';
+const assert=require('assert'),vm=require('vm');
+const {load}=require('./harness');
+const a=load({secrets:'example'}),b=load({secrets:'example'});
+assert.deepStrictEqual(a.loadErrors,[]);assert.deepStrictEqual(b.loadErrors,[]);a.call('setup');
+const run=s=>vm.runInContext(s,a.ctx);
+let owner=null,releases=0,secondRan=false;
+function docLock(id){return {hasLock:()=>owner===id,tryLock:()=>{if(owner!==null)return false;owner=id;return true;},releaseLock:()=>{assert.strictEqual(owner,id);owner=null;releases++;}};}
+a.ctx.LockService={getDocumentLock:()=>docLock('a'),getScriptLock:()=>{throw Error('чужой ScriptLock');}};
+b.ctx.LockService={getDocumentLock:()=>docLock('b'),getScriptLock:()=>{throw Error('чужой ScriptLock');}};
+b.ctx.SpreadsheetApp=a.ctx.SpreadsheetApp;b.ctx.PropertiesService=a.ctx.PropertiesService;
+a.ctx.wtModuleOn_=b.ctx.wtModuleOn_=()=>true;
+a.call('sqrRun_','tick',()=>{
+ assert.strictEqual(owner,'a');
+ run(`PropertiesService.getScriptProperties().setProperty(SQR.PROP_RUNNING,String(Date.now()-1000000));`);
+ b.call('sqrRun_','tick',()=>{secondRan=true;});
+ assert.strictEqual(secondRan,false,'старый timestamp не позволяет обойти реально удерживаемый замок');
+ const metrics=run('SQR_METRICS_');
+ assert.strictEqual(a.call('sqrRun_','nested',()=>{throw Error('nested executed');}),null);
+ assert.strictEqual(run('SQR_METRICS_'),metrics,'вложенный запуск не стирает метрики');
+ assert.strictEqual(owner,'a');return {summary:'done'};
+});
+assert.strictEqual(owner,null);assert.strictEqual(releases,1);
+run(`PropertiesService.getScriptProperties().deleteProperty(SQR.PROP_RUNNING);`);
+owner='a';a.call('sqrRun_','caller-owned',()=>({summary:'done'}));
+assert.strictEqual(owner,'a','чужой DocumentLock не отпущен');owner=null;
+const before=releases;a.call('sqrRun_','throw',()=>{throw Error('expected failure');});
+assert.strictEqual(owner,null);assert.strictEqual(releases,before+1,'ошибка освобождает только свой замок');
+
+const p=load({secrets:'example'}),pr=s=>vm.runInContext(s,p.ctx);p.call('setup');
+pr(`var ss=SpreadsheetApp.getActiveSpreadsheet(),now=new Date('2026-11-10T18:00:00Z');
+var sh=sqrSheet_(ss,SQR.BATTLES,SQR.BATTLES_HDR);
+var battle={session_id:'already',day:'2026-11-10|evening',result:'loss',msg_id:'existing',ended_utc:'2026-11-10T17:00:00Z'};
+sh.getRange(2,1,1,SQR.BATTLES_HDR.length).setValues([SQR.BATTLES_HDR.map(k=>battle[k]||'')]);
+sqrSqb_=()=>false;sqrRoster_=()=>({nicks:{},uidByNick:{},ids:{},ratings:{}});
+wtSqbScheduleTick_=()=>'';sqrsTurnover_=()=>'';sqrPrevWeekMeta_=()=>'';sqrLateAuditTick_=()=>'';
+sqrsMaybeRebuild_=()=>'';sqrPoll_=()=>({nicks:[],items:[]});sqrSqbRecent_=()=>[];
+sqrReadRatings_=()=>null;sqrPhase_=()=>null;sqroIdentify_=()=>'';
+sqrEveningFinalize_=()=>'';sqrEveningFileRetry_=()=>'';sqrRefreshEvenings_=()=>'';
+sqrSaveState_({mode:'idle',live:{},pend:{already:{tries:0,repair:true,replace:true}},fix16:[],fixRate:[],fix17:true,fix18:true,fix20:true,fix23:true,fix31:true,fix37:true,fix30:true});
+sqrProcess_=()=>{throw Error('записанный бой не должен обращаться к CDN/Discord');};
+sqrTick_(ss,now,true);`);
+assert.strictEqual(pr('Object.keys(sqrState_().pend).length'),0);
+assert.strictEqual(pr('sh.getLastRow()'),2,'архив не дополняется дублем');
+assert.strictEqual(pr(`sh.getRange(2,SQR.BATTLES_HDR.indexOf('msg_id')+1).getValue()`),'existing');
+console.log('Атомарный запуск, перекрытие после stale TTL, владение замками и устаревший pending — OK');
