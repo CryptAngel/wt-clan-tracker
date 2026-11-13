@@ -172,16 +172,18 @@ for (const sc of SCENARIOS) {
     const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SNAPSHOTS);
     const members = ['L1', 'L2', 'L3', 'L4', 'L5'].map(function (n, i) {
       return { nick: n, totalActivity: 100 + i, role: 'Private', joinDate: '01.01.2026', clanRating: 500 }; });
-    const fetch0 = fetchClanPage_, recalc0 = runPointsRecalculation;
+    const fetch0 = fetchClanPage_, recalc0 = runPointsRecalculation, boundary0 = isCycleBoundaryDay_;
     let recalcs = 0;
     fetchClanPage_ = function () { return members; };
     runPointsRecalculation = function () { recalcs++; };
+    // Этот сценарий проверяет запись и дедупликацию вне задержки Gaijin.
+    isCycleBoundaryDay_ = function () { return false; };
     const wait = function () { const t = Date.now(); while (Date.now() - t < 3) { /* разные метки времени */ } };
     const n0 = sh.getLastRow(), a = runClanSnapshotLight_(), n1 = sh.getLastRow();
     wait(); const b = runClanSnapshotLight_(), n2 = sh.getLastRow();
     members[0].clanRating = 520;
     wait(); const c = runClanSnapshotLight_(), n3 = sh.getLastRow();
-    fetchClanPage_ = fetch0; runPointsRecalculation = recalc0;
+    fetchClanPage_ = fetch0; runPointsRecalculation = recalc0; isCycleBoundaryDay_ = boundary0;
     return JSON.stringify({ w: [a.written, b.written, c.written], rows: [n1 - n0, n2 - n1, n3 - n2], recalcs: recalcs, r: c.ratings.L1 });
   })()`)); });
   check(light && JSON.stringify(light.w) === '[true,false,true]' && JSON.stringify(light.rows) === '[5,0,5]' &&
