@@ -510,19 +510,12 @@ function setupTriggers_() {
   ScriptApp.newTrigger('runLastSeenRefresh')
     .timeBased().everyHours(6).create();
 
-  // ── Обслуживание — ТРИГГЕР НАМЕРЕННО НЕ СОЗДАЁТСЯ ──────────────────────
-  // Чистка (runMaintenanceV5, wt_maintenance.gs) пока запускается руками.
-  // Как включить по расписанию — ниже, после триггеров модулей.
-
   // Триггеры модулей (Discord — почасовой, полковые — тик раз в 30 минут).
   // Удаление всех триггеров выше иначе молча выключило бы и их.
   const modules = wtModules_();
   modules.forEach(function (m) { if (m.installTriggers) m.installTriggers(); });
 
-  // Чистка раз в цикл, 11:00–12:00 UTC со второго дня (wt_maintenance.gs,
-  // почему именно так — там же). Включить после одного-двух ручных прогонов
-  // по dry-run: раскомментировать строку и «Пересоздать триггеры».
-  // if (typeof maintenanceInstallTrigger_ === 'function') maintenanceInstallTrigger_();
+  if (typeof maintenanceInstallIfEnabled_ === 'function') maintenanceInstallIfEnabled_();
 
   // Переключатели вида в Report (M2:P2) — установочный onEdit, см.
   // onEditInstallable.

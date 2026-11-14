@@ -31,6 +31,7 @@ const MAINT = {
 
   CHECKPOINT_KEY: 'MAINT_V5_CHECKPOINT',
   DONE_KEY:       'MAINT_V5_DONE_CYCLE',   // последний цикл, в котором чистка прошла
+  AUTO_KEY:       'MAINT_V5_AUTO',
   QUARANTINE_SHEET: '🗄 Snapshot Quarantine',
   REPORT_SHEET: '🧹 Maintenance Report',
 };
@@ -173,6 +174,8 @@ function classifyPlayerCycle_(rows, cycle, currentCycle, anchors, ratingFromMs) 
     const diffPrev = !isFirst && vals[i] !== vals[i - 1];
     const diffNext = !isLast  && vals[i] !== vals[i + 1];
     if (isFirst || isLast || diffPrev || diffNext) keepIdx[i] = true;
+    if (!isFirst && (String(sorted[i][SC.ROLE]) !== String(sorted[i - 1][SC.ROLE]) ||
+        String(sorted[i][SC.JOIN]) !== String(sorted[i - 1][SC.JOIN]))) keepIdx[i] = true;
   }
 
   // ── Свежие циклы: плюс всё окно границы ──
@@ -273,6 +276,8 @@ function snapshotAnchors_(data, nowMs) {
 
   const anchors = {};
   const mark = function (item, why) { if (item) anchors[item.key] = anchors[item.key] || why; };
+  // diffRoster_ читает предпоследний ростер как полный снимок.
+  list.slice(-2).forEach(function (item) { mark(item, 'свежий ростер'); });
   const lastBefore = function (ms, fromMs) {
     let best = null;
     list.forEach(function (x) { if (x.s.ms < ms && x.s.ms >= fromMs) best = x; });
@@ -370,7 +375,7 @@ function pendingRenameNicks_(ss) {
 //   • ник в незакрытом переименовании — иначе рвётся связь старого и нового;
 //   • кто играл полковые в текущем сезоне — по его снимкам витрина
 //     показывает рейтинг ушедшего; уйдёт после свёртки сезона.
-function buildPurgeList_(ss, currentCycle) {
+function buildPurgeList_(ss, currentCycle, snapshots, anchors, ratingFrom) {
   const alumSh = ss.getSheetByName(SHEETS.ALUMNI);
   const result = { purge: [], reasons: {}, skippedRename: [] };
   if (!alumSh) return result;
@@ -378,11 +383,18 @@ function buildPurgeList_(ss, currentCycle) {
   const lr = alumSh.getLastRow();
   if (lr <= 1) return result;
 
-  const currentNicks = {};
-  getLatestNicks_(ss).forEach(function (n) { currentNicks[n] = true; });
+  const currentNicks = Object.create(null);
+  snapshots.forEach(function (r) {
+    if (anchors[tsToStr_(r[SC.TS])] === 'свежий ростер') currentNicks[r[SC.NICK]] = true;
+  });
   const renameNicks = pendingRenameNicks_(ss);
 
   const sqbNicks = maintSeasonSqbNicks_(ss);
+  snapshots.forEach(function (r) {
+    if (Number(r[SC.RATING]) > 0 && parseSnapTs_(r[SC.TS]).getTime() >= ratingFrom) {
+      sqbNicks[r[SC.NICK]] = true;
+    }
+  });
 
   const ncols = Math.min(AA_COLS, alumSh.getLastColumn());
   const data = alumSh.getRange(2, 1, lr - 1, ncols).getValues();
@@ -424,6 +436,28 @@ function buildPurgeList_(ss, currentCycle) {
   });
 
   return result;
+}
+
+function maintPreflight_(ss, data) {
+  if (!data.length || data.some(function (r) {
+    return !parseSnapTs_(r[SC.TS]) || !r[SC.NICK] || !Number.isInteger(Number(r[SC.CYCLE])) ||
+      Number(r[SC.CYCLE]) < 1 || r[SC.TOTAL] === '' || !Number.isFinite(Number(r[SC.TOTAL]));
+  })) throw new Error('Snapshots: пустые или некорректные строки');
+  const schemas = [
+    [SHEETS.SNAPSHOTS, SC_COLS, [[SC.TS, 'timestamp_utc'], [SC.NICK, 'nick'], [SC.RATING, 'clan_rating']]],
+    [SHEETS.ACTIVITY_LOG, AL_COLS, [[AL.ID, 'id'], [AL.LAST_REPLAY_ID, 'last_replay_id']]],
+    [SHEETS.ALUMNI, AA_COLS, [[AA.ID, 'id'], [AA.LEFT_CYCLE, 'left_cycle']]],
+  ];
+  schemas.forEach(function (schema) {
+    const sh = ss.getSheetByName(schema[0]);
+    if (!sh || sh.getLastColumn() !== schema[1]) {
+      throw new Error('Неожиданная схема ' + schema[0]);
+    }
+    const header = sh.getRange(1, 1, 1, schema[1]).getValues()[0];
+    if (schema[2].some(function (field) { return header[field[0]] !== field[1]; })) {
+      throw new Error('Неожиданные заголовки ' + schema[0]);
+    }
+  });
 }
 
 
@@ -469,34 +503,12 @@ function dryRunMaintenanceV5() {
   const data = snapSh.getRange(2, 1, lr - 1, SC_COLS).getValues();
   Logger.log('Текущий цикл: ' + currentCycle + '. Строк в Snapshots: ' + data.length);
 
-  // ── ПРЕДПОЛЁТНАЯ ПРОВЕРКА РАЗБОРА ВРЕМЕНИ ──
-  // Непарсящаяся метка не роняет расчёт — она молча выключает ВСЕ проверки
-  // границы цикла (карантин по времени, окно 23:30–02:30). Именно так и
-  // случилось в первой версии: parseTs_ ждёт формат fmtTs_ с пробелом,
-  // а в Snapshots лежит ISO с 'T'. Отказ был бесшумным.
-  let tsFail = 0;
-  const tsFailSamples = [];
-  for (let i = 0; i < data.length; i++) {
-    if (parseSnapTs_(data[i][SC.TS]) === null) {
-      tsFail++;
-      if (tsFailSamples.length < 3) tsFailSamples.push(String(data[i][SC.TS]));
-    }
-  }
-  if (tsFail > 0) {
-    Logger.log('🔴 ОСТАНОВЛЕНО: не разобрано меток времени ' + tsFail + ' из ' + data.length);
-    Logger.log('   Примеры: ' + tsFailSamples.join(' | '));
-    Logger.log('   Проверки границы цикла работали бы вхолостую — чинить parseSnapTs_.');
-    return;
-  }
-  Logger.log('✅ Метки времени: ' + data.length + '/' + data.length + ' разобраны.');
-
-  // ── Purge ──
-  const purgeInfo = buildPurgeList_(ss, currentCycle);
-  const purgeSet = {};
+  maintPreflight_(ss, data);
+  const anchors = snapshotAnchors_(data, t0);
+  const ratingFrom = maintRecentFromMs_(t0);
+  const purgeInfo = buildPurgeList_(ss, currentCycle, data, anchors, ratingFrom);
+  const purgeSet = Object.create(null);
   purgeInfo.purge.forEach(function (n) { purgeSet[n] = true; });
-
-  const anchors = snapshotAnchors_(data, Date.now());
-  const ratingFrom = maintRecentFromMs_(Date.now());
 
   // ── Группировка ──
   const groups = {};
@@ -731,20 +743,17 @@ function runMaintenanceV5() {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const currentCycle = getCycleNumber(new Date());
 
-    migrateAlumniSchema_(ss);
-    migrateActivityLogSchema_(ss);
-
-    const purgeInfo = buildPurgeList_(ss, currentCycle);
-    const purgeSet = {};
-    purgeInfo.purge.forEach(function (n) { purgeSet[n] = true; });
-
     const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
     const lr = snapSh.getLastRow();
     if (lr <= 1) { log_('runMaintenanceV5: Snapshots пуст'); return false; }
 
     const data = snapSh.getRange(2, 1, lr - 1, SC_COLS).getValues();
-    const anchors = snapshotAnchors_(data, Date.now());
-    const ratingFrom = maintRecentFromMs_(Date.now());
+    maintPreflight_(ss, data);
+    const anchors = snapshotAnchors_(data, t0);
+    const ratingFrom = maintRecentFromMs_(t0);
+    const purgeInfo = buildPurgeList_(ss, currentCycle, data, anchors, ratingFrom);
+    const purgeSet = Object.create(null);
+    purgeInfo.purge.forEach(function (n) { purgeSet[n] = true; });
 
     const groups = {};
     const order = [];
@@ -758,17 +767,10 @@ function runMaintenanceV5() {
 
     const kept = [];
     const quarantine = [];
-    let processed = 0, ranOut = false;
-
     for (let i = 0; i < order.length; i++) {
       if (Date.now() - t0 > MAINT.TIME_BUDGET_MS) {
-        // Бюджет кончился: всё необработанное сохраняем КАК ЕСТЬ.
-        // Лучше недосжать, чем оборваться на середине записи.
-        for (let j = i; j < order.length; j++) {
-          groups[order[j]].forEach(function (r) { kept.push(r); });
-        }
-        ranOut = true;
-        break;
+        log_('runMaintenanceV5: бюджет исчерпан до записи, обработано ' + i + '/' + order.length);
+        return false;
       }
       const key = order[i];
       const cycle = parseInt(key.split('\u0001')[1]);
@@ -779,7 +781,6 @@ function runMaintenanceV5() {
       } else {
         res.keep.forEach(function (r) { kept.push(r); });
       }
-      processed++;
     }
 
     // Хронологический порядок — инвариант листа.
@@ -788,7 +789,8 @@ function runMaintenanceV5() {
       return ta < tb ? -1 : (ta > tb ? 1 : 0);
     });
 
-    const removed = safeRewriteSheet_(snapSh, kept, lr - 1, SC_COLS);
+    if (Date.now() - t0 > MAINT.TIME_BUDGET_MS) return false;
+    const removed = kept.length < data.length ? safeRewriteSheet_(snapSh, kept, lr - 1, SC_COLS) : 0;
 
     // ── Activity Log ──
     let alogRemoved = 0;
@@ -803,18 +805,8 @@ function runMaintenanceV5() {
       if (alogRemoved > 0) safeRewriteSheet_(alogSh, keptA, alr - 1, AL_COLS);
     }
 
-    // Служебное — только если Snapshots дожаты: при оборванном прогоне
-    // безопаснее ничего больше не трогать.
-    const house = ranOut ? { rseen: 0, uid: 0, probes: 0, skipped: 'прогон не завершён' }
-                         : maintHousekeeping_(ss, stayNicks, true);
-
-    if (ranOut) {
-      props.setProperty(MAINT.CHECKPOINT_KEY, String(processed));
-      log_('runMaintenanceV5: БЮДЖЕТ ВРЕМЕНИ исчерпан на ' + processed + '/' +
-           order.length + ' циклов — остальное сохранено без сжатия, запустить повторно');
-    } else {
-      props.deleteProperty(MAINT.CHECKPOINT_KEY);
-    }
+    const house = maintHousekeeping_(ss, stayNicks, true);
+    props.deleteProperty(MAINT.CHECKPOINT_KEY);
 
     writeQuarantineSheet_(ss, quarantine, 'run');
 
@@ -824,7 +816,8 @@ function runMaintenanceV5() {
          ' циклов, Activity Log −' + alogRemoved + ' строк, служебное: ' +
          (house.skipped || ('RSEEN_ −' + house.rseen + ', UID_MAP −' + house.uid + ', пробы −' + house.probes)) +
          ', ' + Math.round((Date.now() - t0) / 1000) + 'с');
-    return !ranOut;
+    props.setProperty(MAINT.DONE_KEY, String(currentCycle));
+    return true;
 
   } catch (e) {
     log_('runMaintenanceV5 ERROR: ' + e + ' | ' + (e.stack || ''));
@@ -955,8 +948,8 @@ function runMaintenanceV5Manual() {
     'Сначала запусти DRY-RUN и разбери лист "' + MAINT.REPORT_SHEET + '".\n\n' +
     '⚠️ Действие необратимо. Продолжить?', ui.ButtonSet.YES_NO);
   if (c !== ui.Button.YES) return;
-  runMaintenanceV5();
-  ui.alert('✅ Готово. Детали — в Executions.');
+  ui.alert(runMaintenanceV5() ? '✅ Готово. Детали — в Executions.' :
+    'Прогон не завершён. Проверь журнал Executions.');
 }
 
 
@@ -1048,15 +1041,28 @@ function runMaintenanceScheduled() {
   const dayInCycle = Math.floor((now.getTime() - cycleStartMs_(cycle)) / 86400000);
   if (dayInCycle < 1) return;
   const props = PropertiesService.getScriptProperties();
-  if (props.getProperty(MAINT.DONE_KEY) === String(cycle)) return;
-  if (runMaintenanceV5()) props.setProperty(MAINT.DONE_KEY, String(cycle));
+  if (props.getProperty(MAINT.AUTO_KEY) !== '1' || props.getProperty(MAINT.DONE_KEY) === String(cycle)) return;
+  runMaintenanceV5();
 }
 
-// Ставится из setupTriggers_ (Code.gs), вызов там пока закомментирован:
-// первые прогоны — руками, по dry-run.
+/** Включает автоматическую чистку после успешного боевого прогона в этом цикле. */
+function enableMaintenanceAuto() {
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty(MAINT.DONE_KEY) !== String(getCycleNumber(new Date()))) {
+    throw new Error('Сначала нужен успешный боевой прогон в текущем цикле');
+  }
+  maintenanceInstallTrigger_();
+  props.setProperty(MAINT.AUTO_KEY, '1');
+  log_('Обслуживание: авто включено, 11:00–12:00 UTC');
+}
+
+function maintenanceInstallIfEnabled_() {
+  if (PropertiesService.getScriptProperties().getProperty(MAINT.AUTO_KEY) === '1') maintenanceInstallTrigger_();
+}
+
 function maintenanceInstallTrigger_() {
   ScriptApp.getProjectTriggers()
     .filter(function (t) { return t.getHandlerFunction() === 'runMaintenanceScheduled'; })
     .forEach(function (t) { ScriptApp.deleteTrigger(t); });
-  ScriptApp.newTrigger('runMaintenanceScheduled').timeBased().everyDays(1).atHour(11).create();
+  ScriptApp.newTrigger('runMaintenanceScheduled').timeBased().everyDays(1).atHour(11).inTimezone('Etc/UTC').create();
 }
