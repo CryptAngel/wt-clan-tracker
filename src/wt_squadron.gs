@@ -1,6 +1,6 @@
 // Полковые бои: сбор, рейтинги, витрина и отчёты.
 // Устройство — docs/knowledge.md §13; модуль работает без разбора реплеев.
-const SQUADRON_VERSION = '4.13.2';
+const SQUADRON_VERSION = '4.13.3';
 
 // Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
 // по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
@@ -1642,20 +1642,27 @@ function sqbRebuildAnalytics_(ss) {
   push([''], '');
 
   // ── Игроки сезона ─────────────────────────────────────────────
-  push(['Игроки сезона'], 'section');
+  const sortKey = 'WT_SEASON_PLAYER_SORT_' + SQB.ANALYTICS;
+  const sortMode = PropertiesService.getScriptProperties().getProperty(sortKey) === 'По рейтингу' ? 'По рейтингу' : 'По боям';
+  const playerSection = out.length + 1;
+  push(['Игроки сезона', sortMode], 'section');
   push(['Ник', 'Боёв', 'Доля', 'Дней', 'Рейтинг', 'Δ за свой день', 'Последний день'], 'hdr');
   // Сначала те, кто в полку, по числу боёв; ушедшие — внизу серым: их
   // бои в сезоне остаются, но в текущий состав они не входят.
   const inClan = function (n) { return roster.ratings[n] !== undefined; };
+  const playerRatings = {};
+  Object.keys(players).forEach(function (n) {
+    playerRatings[n] = inClan(n) ? roster.ratings[n] : sqbLastKnownRating_(ss, n);
+  });
   const nicks = Object.keys(players).sort(function (a, b) {
-    return (inClan(b) - inClan(a)) || players[b].n - players[a].n || (a < b ? -1 : 1);
+    const ratingOrder = sortMode === 'По рейтингу' ? (Number(playerRatings[b]) || 0) - (Number(playerRatings[a]) || 0) : 0;
+    return (inClan(b) - inClan(a)) || ratingOrder || players[b].n - players[a].n || (a < b ? -1 : 1);
   });
   if (!nicks.length) push(['—'], 'note');
   nicks.forEach(function (n) {
     const p = players[n], share = p.n / battles.length;
-    const gone = inClan(n) ? null : sqbLastKnownRating_(ss, n);
     push([n, p.n, sqbBar_(share, 10) + ' ' + Math.round(share * 100) + '%', Object.keys(p.days).length,
-          inClan(n) ? roster.ratings[n] : (gone === null ? '—' : gone),
+          playerRatings[n] === null ? '—' : playerRatings[n],
           num(playersDelta(p.lastDay.key, n)), p.lastDay.label], inClan(n) ? '' : 'gone', [5]);
   });
   push([''], '');
@@ -1736,6 +1743,11 @@ function sqbRebuildAnalytics_(ss) {
   if (!sh) sh = ss.insertSheet(SQB.ANALYTICS);
   sh.clear();
   sh.getRange(1, 1, values.length, W).setValues(values);
+  sh.getRange(playerSection, 2).setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireValueInList(['По боям', 'По рейтингу'], true).setAllowInvalid(false).build());
+  if (nicks.length) sh.getRange(playerSection + 2, 2, nicks.length, 1).setNumberFormat('0');
+  if (nicks.length > 20) sh.getRange(playerSection + 21, 1, 1, 8)
+    .setBorder(null, null, true, null, null, null, '#999999', SpreadsheetApp.BorderStyle.SOLID);
 
   const deltaRanges = [];
   out.forEach(function (o, i) {
@@ -2423,8 +2435,14 @@ function sqbLastBattleEnd_(ss, dayKey) {
 // работает везде. Снимается сразу, чтобы не висела до пересборки.
 function sqbOnEdit_(e) {
   if (!e || !e.source || !e.range) return false;
-  const sh = e.source.getActiveSheet();
+  const sh = e.range.getSheet();
   if (sh.getName() !== SQB.ANALYTICS) return false;
+  if (e.range.getColumn() === 2 && ['По боям', 'По рейтингу'].indexOf(e.value) >= 0 &&
+      sh.getRange(e.range.getRow(), 1).getValue() === 'Игроки сезона') {
+    PropertiesService.getScriptProperties().setProperty('WT_SEASON_PLAYER_SORT_' + SQB.ANALYTICS, e.value);
+    sqbRebuildAnalytics_(e.source);
+    return true;
+  }
   if (e.range.getRow() !== SQB_CLOSE_ROW || e.range.getColumn() !== SQB_CLOSE_COL) return false;
   if (!(e.value === 'TRUE' || e.value === true)) return true;
   e.range.setValue(false);
