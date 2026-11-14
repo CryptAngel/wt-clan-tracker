@@ -103,6 +103,7 @@ function isInBoundaryKeepWindow_(tsStr, cycle) {
 // }
 // ratingFromMs — с какого момента хранятся смены рейтинга (maintRecentFromMs_).
 function classifyPlayerCycle_(rows, cycle, currentCycle, anchors, ratingFromMs) {
+  if (cycle === 0) return { keep: rows, quarantine: false, flags: [] };
   const sorted = rows.slice().sort(function (a, b) {
     const ta = tsToStr_(a[SC.TS]), tb = tsToStr_(b[SC.TS]);
     return ta < tb ? -1 : (ta > tb ? 1 : 0);
@@ -391,7 +392,8 @@ function buildPurgeList_(ss, currentCycle, snapshots, anchors, ratingFrom) {
 
   const sqbNicks = maintSeasonSqbNicks_(ss);
   snapshots.forEach(function (r) {
-    if (Number(r[SC.RATING]) > 0 && parseSnapTs_(r[SC.TS]).getTime() >= ratingFrom) {
+    if (Number(r[SC.CYCLE]) === 0 ||
+        (Number(r[SC.RATING]) > 0 && parseSnapTs_(r[SC.TS]).getTime() >= ratingFrom)) {
       sqbNicks[r[SC.NICK]] = true;
     }
   });
@@ -439,10 +441,16 @@ function buildPurgeList_(ss, currentCycle, snapshots, anchors, ratingFrom) {
 }
 
 function maintPreflight_(ss, data) {
-  if (!data.length || data.some(function (r) {
-    return !parseSnapTs_(r[SC.TS]) || !r[SC.NICK] || !Number.isInteger(Number(r[SC.CYCLE])) ||
-      Number(r[SC.CYCLE]) < 1 || r[SC.TOTAL] === '' || !Number.isFinite(Number(r[SC.TOTAL]));
-  })) throw new Error('Snapshots: пустые или некорректные строки');
+  if (!data.length) throw new Error('Snapshots: пустой лист');
+  data.forEach(function (r, i) {
+    const cycle = Number(r[SC.CYCLE]);
+    const invalid = [
+      [!parseSnapTs_(r[SC.TS]), 'timestamp_utc'], [!r[SC.NICK], 'nick'],
+      [r[SC.CYCLE] === '' || !Number.isInteger(cycle) || cycle < 0, 'cycle_number'],
+      [r[SC.TOTAL] === '' || !Number.isFinite(Number(r[SC.TOTAL])), 'total_activity'],
+    ].filter(function (x) { return x[0]; }).map(function (x) { return x[1]; });
+    if (invalid.length) throw new Error('Snapshots, строка ' + (i + 2) + ': ' + invalid.join(', '));
+  });
   const schemas = [
     [SHEETS.SNAPSHOTS, SC_COLS, [[SC.TS, 'timestamp_utc'], [SC.NICK, 'nick'], [SC.RATING, 'clan_rating']]],
     [SHEETS.ACTIVITY_LOG, AL_COLS, [[AL.ID, 'id'], [AL.LAST_REPLAY_ID, 'last_replay_id']]],
