@@ -541,7 +541,12 @@ function isCycleBoundaryDay_(date) {
 
 //  01:00 daily trigger target — only runs the real snapshot on days a cycle boundary just happened (~1h ago).
 function runClanSnapshotAtCycleStart_() {
+  return wtPerfRun_('runClanSnapshotAtCycleStart_', runClanSnapshotAtCycleStartMeasured_);
+}
+
+function runClanSnapshotAtCycleStartMeasured_() {
   if (!isCycleBoundaryDay_(new Date())) {
+    wtPerfFields_({ outcome: 'notCycleBoundary' });
     log_('runClanSnapshotAtCycleStart_: not a boundary day, skipping (once-per-cycle checkpoint)');
     return;
   }
@@ -558,6 +563,10 @@ function runClanSnapshotAtCycleStart_() {
 // Поэтому цикл вычисляется по намерению: если запуск произошёл в первые
 // BOUNDARY_GRACE_MIN минут после границы, снимок принадлежит предыдущему циклу.
 function runClanSnapshotAtCycleEnd_() {
+  return wtPerfRun_('runClanSnapshotAtCycleEnd_', runClanSnapshotAtCycleEndMeasured_);
+}
+
+function runClanSnapshotAtCycleEndMeasured_() {
   const BOUNDARY_GRACE_MIN = 30; // окно задержки Gaijin (до 20 мин) + запас
 
   const now = new Date();
@@ -577,6 +586,7 @@ function runClanSnapshotAtCycleEnd_() {
     : isCycleBoundaryDay_(tomorrow);
 
   if (!boundaryOk) {
+    wtPerfFields_({ outcome: 'notCycleBoundary' });
     log_('runClanSnapshotAtCycleEnd_: not a boundary transition, skipping (once-per-cycle checkpoint)');
     return;
   }
@@ -680,6 +690,10 @@ function resetTriggers() {
  *   объект события) игнорируется.
  */
 function runClanSnapshot(forcedCycle) {
+  return wtPerfRun_('runClanSnapshot', () => runClanSnapshotMeasured_(forcedCycle));
+}
+
+function runClanSnapshotMeasured_(forcedCycle) {
   const cycleOverride =
     (typeof forcedCycle === 'number' && isFinite(forcedCycle)) ? forcedCycle : null;
 
@@ -694,18 +708,21 @@ function runClanSnapshot(forcedCycle) {
   const SNAPSHOT_LOCK_WAIT_MS = 180000;
   const lock = LockService.getScriptLock();
   const waitStart = Date.now();
-  if (!lock.tryLock(SNAPSHOT_LOCK_WAIT_MS)) {
+  if (!wtPerfSpan_('scriptLock', () => lock.tryLock(SNAPSHOT_LOCK_WAIT_MS))) {
+    wtPerfFields_({ outcome: 'lockBusy' });
     log_('runClanSnapshot: СНИМОК ПРОПУЩЕН — замок занят дольше ' +
          (SNAPSHOT_LOCK_WAIT_MS / 1000) + ' с');
     return;
   }
-  const waitedSec = (Date.now() - waitStart) / 1000;
+  const acquired = Date.now();
+  const waitedSec = (acquired - waitStart) / 1000;
   if (waitedSec >= 5) log_('runClanSnapshot: ждал замок ' + waitedSec.toFixed(0) + ' с');
 
   try {
     const now     = new Date();
-    const members = fetchClanPage_();
+    const members = wtPerfSpan_('snapshotClanPage', fetchClanPage_);
     if (!validateMembers_(members)) {
+      wtPerfFields_({ outcome: 'invalidRoster' });
       log_('runClanSnapshot: validation failed, skipping');
       return;
     }
@@ -715,7 +732,8 @@ function runClanSnapshot(forcedCycle) {
     // ── CRITICAL: the write itself must never be skipped or half-done ──────
     // If this throws, we want a loud failure — no snapshot is better than a
     // silently-corrupt one. Not wrapped in the try/catch below.
-    writeToSnapshots_(ss, members, now, cycleOverride);
+    wtPerfSpan_('snapshotWrite', () => writeToSnapshots_(ss, members, now, cycleOverride));
+    wtPerfCount_('snapshotMembersWritten', members.length);
 
     // Рейтинг и название полка лежат на той же странице, что ростер:
     // запрос уже сделан.
@@ -735,7 +753,7 @@ function runClanSnapshot(forcedCycle) {
     // stale with no visible error (previously all of this shared one try/catch
     // with the write itself).
     try {
-      snapshotRosterEffects_(ss, members, now);
+      wtPerfSpan_('snapshotRosterEffects', () => snapshotRosterEffects_(ss, members, now));
 
       // Пересчёт очков прямо здесь, а не раз в сутки руками. Report он
       // пересобирает сам, поэтому отдельный rebuildReport_ не нужен — иначе
@@ -749,20 +767,23 @@ function runClanSnapshot(forcedCycle) {
       // Плата известна и принята: Points Review перестраивается целиком,
       // и набранный, но не применённый manual_input стирается. Значения
       // применять сразу (🔧 Применить ручные коррекции), а не копить.
-      runPointsRecalculation(true);
+      wtPerfSpan_('snapshotPointsReport', () => runPointsRecalculation(true));
 
       updateDetailDropdown_(ss, currentNicks.slice().sort());
       log_('runClanSnapshot OK: ' + members.length + ' members, cycle ' +
            (cycleOverride !== null ? cycleOverride + ' (forced)' : getCycleNumber(now)));
     } catch (derivedErr) {
+      wtPerfFields_({ outcome: 'derivedError' });
       // Snapshot is safely written; only downstream processing failed.
       log_('runClanSnapshot: snapshot written OK, but downstream processing FAILED: ' + derivedErr +
            ' | Report/ActivityLog/Dropdown may be stale until next successful run.');
     }
   } catch (e) {
+    wtPerfFields_({ outcome: 'error' });
     log_('runClanSnapshot ERROR (snapshot write or fetch failed): ' + e);
   } finally {
-    lock.releaseLock();
+    wtPerfSpan_('releaseLock', () => lock.releaseLock());
+    wtPerfFields_({ lockHeldMs: Math.max(0, Date.now() - acquired) });
   }
 }
 
@@ -773,7 +794,7 @@ function snapshotRosterEffects_(ss, members, now) {
   // Roster diff (after write — matches original indexing) feeds BOTH
   // Alumni detection AND rename-candidate detection (Block 4.1) from a
   // single snapshot read instead of two.
-  const diff = diffRoster_(ss, currentNicks);
+  const diff = wtPerfSpan_('snapshotRosterDiff', () => diffRoster_(ss, currentNicks));
   applyInClanRenames_(ss, diff, members);
   detectAlumni_(ss, diff.departed, diff.prevTs, now);
 
@@ -784,7 +805,7 @@ function snapshotRosterEffects_(ss, members, now) {
   }
 
   // Signal 1: update last_seen for players whose total_activity changed
-  updateLastSeenFromTotal_(ss, members, now);
+  wtPerfSpan_('snapshotLastSeen', () => updateLastSeenFromTotal_(ss, members, now));
 
   // Новичок получает строку Activity Log СЕЙЧАС, а не через цикл, когда
   // дойдёт профиль-скан. Без строки его не видит ни движок очков, ни
@@ -808,9 +829,12 @@ function runClanSnapshotLight_() {
     return { ok: false, reason: 'окно задержки после границы цикла' };
   }
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) return { ok: false, reason: 'замок занят' };
+  if (!wtPerfSpan_('snapshotLightLock', () => lock.tryLock(10000))) {
+    wtPerfCount_('snapshotLightLockBusy');
+    return { ok: false, reason: 'замок занят' };
+  }
   try {
-    const members = fetchClanPage_();
+    const members = wtPerfSpan_('snapshotClanPage', fetchClanPage_);
     if (!validateMembers_(members)) return { ok: false, reason: 'страница полка не прочитана',
       sourceResult: { ok: false, httpStatus: CLAN_PAGE_RESULT_ && CLAN_PAGE_RESULT_.httpStatus || 0,
         reason: CLAN_PAGE_RESULT_ && CLAN_PAGE_RESULT_.reason || 'ростер не распознан' } };
@@ -820,14 +844,18 @@ function runClanSnapshotLight_() {
     const clanRating = (typeof CLAN_PAGE_META_ !== 'undefined' && CLAN_PAGE_META_) ? CLAN_PAGE_META_.rating : null;
     const out = { ok: true, written: false, ts: now, ratings: ratings, clanRating: clanRating };
 
-    if (snapshotUnchanged_(ss, members)) return out;
-    writeToSnapshots_(ss, members, now);
+    if (wtPerfSpan_('snapshotCompare', () => snapshotUnchanged_(ss, members))) {
+      wtPerfCount_('snapshotLightUnchanged');
+      return out;
+    }
+    wtPerfSpan_('snapshotWrite', () => writeToSnapshots_(ss, members, now));
+    wtPerfCount_('snapshotMembersWritten', members.length);
     out.written = true;
     wtModules_().forEach(function (m) {
       if (!m.onSnapshot) return;
       try { m.onSnapshot(ss); } catch (e) { log_(m.name + '.onSnapshot: ' + e); }
     });
-    try { snapshotRosterEffects_(ss, members, now); }
+    try { wtPerfSpan_('snapshotRosterEffects', () => snapshotRosterEffects_(ss, members, now)); }
     catch (e) { log_('runClanSnapshotLight_: снимок записан, но разбор состава упал: ' + e); }
     log_('runClanSnapshotLight_: ' + members.length + ' members, без пересчёта очков');
     return out;
@@ -835,7 +863,7 @@ function runClanSnapshotLight_() {
     log_('runClanSnapshotLight_ ERROR: ' + e);
     return { ok: false, reason: String(e).slice(0, 120) };
   } finally {
-    lock.releaseLock();
+    wtPerfSpan_('releaseLock', () => lock.releaseLock());
   }
 }
 
@@ -3692,6 +3720,54 @@ function fmtDate_(d) {
 
 function log_(msg) {
   Logger.log('[WTT] ' + msg);
+}
+
+var WT_PERF_ = null;
+
+function wtPerfRun_(job, fn) {
+  // Первая порция и лёгкий снимок входят в исполнение вызвавшего их триггера.
+  if (WT_PERF_) return fn();
+  const info = { job: job, startMs: Date.now(), outcome: 'ok', counts: {}, stages: {} };
+  WT_PERF_ = { info: info, frame: null };
+  try { return fn(); }
+  catch (e) { info.outcome = 'error'; throw e; }
+  finally {
+    WT_PERF_ = null;
+    info.elapsedMs = Math.max(0, Date.now() - info.startMs);
+    const measured = Object.values(info.stages).reduce((sum, stage) => sum + stage.ms, 0);
+    info.unaccountedMs = info.elapsedMs - measured;
+    try { log_('perf.v1 ' + JSON.stringify(info)); } catch (e) { /* диагностика не меняет результат */ }
+  }
+}
+
+function wtPerfSpan_(stage, fn) {
+  const perf = WT_PERF_;
+  if (!perf) return fn();
+  const parent = perf.frame, frame = { started: Date.now(), childMs: 0 };
+  perf.frame = frame;
+  try { return fn(); }
+  finally {
+    const elapsed = Math.max(frame.childMs, Date.now() - frame.started);
+    const total = perf.info.stages[stage] || (perf.info.stages[stage] = { ms: 0, calls: 0 });
+    total.ms += elapsed - frame.childMs;
+    total.calls++;
+    if (parent) parent.childMs += elapsed;
+    perf.frame = parent;
+  }
+}
+
+function wtPerfFields_(fields) {
+  if (WT_PERF_) Object.assign(WT_PERF_.info, fields);
+}
+
+function wtPerfCount_(key, count) {
+  if (!WT_PERF_) return;
+  const counts = WT_PERF_.info.counts;
+  counts[key] = (counts[key] || 0) + (count === undefined ? 1 : count);
+}
+
+function wtPerfSleep_(ms) {
+  wtPerfSpan_('sleep', () => Utilities.sleep(ms));
 }
 
 

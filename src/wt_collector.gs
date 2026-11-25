@@ -338,6 +338,10 @@ function reportProxyQuota() {
 
 
 function runProfileFetch() {
+  return wtPerfRun_('runProfileFetch', runProfileFetch_);
+}
+
+function runProfileFetch_() {
   try {
     const ss           = SpreadsheetApp.getActiveSpreadsheet();
     const now          = new Date();
@@ -350,6 +354,7 @@ function runProfileFetch() {
     // 122 players × daily = ~3660 credits/mo. 122 × once/cycle (10 cycles/mo)
     // = ~1220 credits/mo — fits in one account with margin.
     if (!isCycleShift) {
+      wtPerfFields_({ outcome: 'alreadyScanned' });
       log_('runProfileFetch: cycle ' + currentCycle + ' already scanned (last_prof_cycle=' +
            lastCycle + '), skipping — runs once per cycle');
       return;
@@ -369,8 +374,8 @@ function runProfileFetch() {
       return;
     }
 
-    const nicks = getLatestNicks_(ss);
-    if (!nicks.length) { log_('runProfileFetch: no members in Snapshots'); return; }
+    const nicks = wtPerfSpan_('latestRoster', () => getLatestNicks_(ss));
+    if (!nicks.length) { wtPerfFields_({ outcome: 'noRoster' }); log_('runProfileFetch: no members in Snapshots'); return; }
 
     log_('runProfileFetch: queuing ' + nicks.length + ' profiles, batch=' + CONFIG.PROF_BATCH_SIZE);
 
@@ -392,6 +397,7 @@ function runProfileFetch() {
     // Kick off first batch immediately (no lock conflict: we hold none)
     runProfileFetchBatch();
   } catch (e) {
+    wtPerfFields_({ outcome: 'error' });
     log_('runProfileFetch ERROR: ' + e);
   }
 }
@@ -428,19 +434,42 @@ function profileBatchObserve_(r, nick) {
  * Self-destructs the trigger when all players are processed.
  */
 function runProfileFetchBatch() {
-  const pause = profileBatchGuard_();
-  if (pause.until > Date.now()) { log_('runProfileFetchBatch: пауза источника до ' + new Date(pause.until).toISOString()); return; }
+  return wtPerfRun_('runProfileFetchBatch', runProfileFetchBatch_);
+}
+
+function runProfileFetchBatch_() {
+  const pause = wtPerfSpan_('profileGuard', profileBatchGuard_);
+  if (pause.until > Date.now()) {
+    wtPerfFields_({ outcome: 'sourcePause' });
+    log_('runProfileFetchBatch: пауза источника до ' + new Date(pause.until).toISOString());
+    return;
+  }
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) {
+  if (!wtPerfSpan_('scriptLock', () => lock.tryLock(5000))) {
+    wtPerfFields_({ outcome: 'lockBusy' });
     log_('runProfileFetchBatch: locked, will retry next trigger');
     return;
   }
+  const acquired = Date.now();
+  try {
+    wtPerfSpan_('underScriptLock', runProfileFetchBatchLocked_);
+  } finally {
+    wtPerfSpan_('releaseLock', () => lock.releaseLock());
+    wtPerfFields_({ lockHeldMs: Math.max(0, Date.now() - acquired) });
+  }
+}
+
+function runProfileFetchBatchLocked_() {
   try {
     const props     = PropertiesService.getScriptProperties();
-    if (profileBatchGuard_().until > Date.now()) return;
+    if (wtPerfSpan_('profileGuard', profileBatchGuard_).until > Date.now()) {
+      wtPerfFields_({ outcome: 'sourcePause' });
+      return;
+    }
     const nicksJson = props.getProperty('PROF_NICKS');
 
     if (!nicksJson) {
+      wtPerfFields_({ outcome: 'noQueue' });
       stopProfBatchTrigger_();
       log_('runProfileFetchBatch: no batch state, stopping');
       return;
@@ -451,14 +480,18 @@ function runProfileFetchBatch() {
     const idx          = parseInt(props.getProperty('PROF_INDEX') || '0');
     const isCycleShift = props.getProperty('PROF_CYCLE_SHIFT') === '1';
     const targetCycle  = props.getProperty('PROF_TARGET_CYCLE');
+    wtPerfFields_({ mode: isCycleShift ? 'cycleShift' : 'profile', cycle: Number(targetCycle) || null,
+      total: total, cursorBefore: idx, cursorAfter: idx });
 
     if (idx >= total) {
+      wtPerfFields_({ outcome: 'complete' });
       stopProfBatchTrigger_();
       log_('runProfileFetchBatch: already complete, cleaning up');
       return;
     }
 
     const batch = nicks.slice(idx, idx + CONFIG.PROF_BATCH_SIZE);
+    wtPerfCount_('playersScheduled', batch.length);
     const end   = Math.min(idx + CONFIG.PROF_BATCH_SIZE, total);
     log_('runProfileFetchBatch: ' + (idx+1) + '–' + end + ' of ' + total
          + (isCycleShift ? ' [cycle shift]' : ''));
@@ -469,6 +502,7 @@ function runProfileFetchBatch() {
     // Батч не сдвинулся и живых ключей не осталось — дальше триггер будет
     // молотить вхолостую каждые 5 минут. Останавливаемся с записью в лог.
     if (processedCount === 0 && !proxyHasLiveKey_()) {
+      wtPerfFields_({ outcome: 'noLiveKey' });
       stopProfBatchTrigger_();
       setConfig_(SpreadsheetApp.getActiveSpreadsheet(), 'proxy_status',
                  'сбор остановлен ' + fmtTs_(new Date()) + ' — живых ключей нет');
@@ -477,7 +511,8 @@ function runProfileFetchBatch() {
     }
 
     const newIdx = idx + processedCount; // advance only by what actually completed
-    props.setProperty('PROF_INDEX', newIdx.toString());
+    wtPerfSpan_('cursorWrite', () => props.setProperty('PROF_INDEX', newIdx.toString()));
+    wtPerfFields_({ cursorAfter: newIdx, outcome: newIdx >= total ? 'complete' : processedCount < batch.length ? 'partial' : 'ok' });
     log_('runProfileFetchBatch: batch done, next at ' + newIdx +
          (processedCount < batch.length ? ' (partial — time budget reached)' : ''));
 
@@ -491,13 +526,12 @@ function runProfileFetchBatch() {
       setConfig_(ss, 'profile_last_success_utc', fmtTs_(new Date()));
       props.deleteProperty('PROF_TARGET_CYCLE');
 
-      rebuildReport_(ss);
+      wtPerfSpan_('report', () => rebuildReport_(ss));
       log_('runProfileFetchBatch: ALL DONE — ' + total + ' players, cycle ' + targetCycle);
     }
   } catch (e) {
+    wtPerfFields_({ outcome: 'error' });
     log_('runProfileFetchBatch ERROR: ' + e);
-  } finally {
-    lock.releaseLock();
   }
 }
 
@@ -804,7 +838,7 @@ function fetchProfileFirecrawl_(nick, keyEntry) {
   const targetUrl = CONFIG.PLAYER_URL_BASE + encodeURIComponent(nick);
   const tag       = ' [#' + keyEntry.id + ' fc]';
   try {
-    const res = UrlFetchApp.fetch('https://api.firecrawl.dev/v2/scrape', {
+    const res = wtPerfSpan_('profileHttpFirecrawl', () => UrlFetchApp.fetch('https://api.firecrawl.dev/v2/scrape', {
       method:      'post',
       contentType: 'application/json',
       headers:     { 'Authorization': 'Bearer ' + keyEntry.key },
@@ -816,10 +850,10 @@ function fetchProfileFirecrawl_(nick, keyEntry) {
         maxAge:          1000,
       }),
       muteHttpExceptions: true,
-    });
+    }));
 
     const code = res.getResponseCode();
-    const body = res.getContentText();
+    const body = wtPerfSpan_('profileResponse', () => res.getContentText());
 
     if (code !== 200) {
       // Тело пишем всегда: таблица кодов в classifyProxyFailure_ — гипотеза,
@@ -850,7 +884,7 @@ function fetchProfileFirecrawl_(nick, keyEntry) {
       return { ok:false, status:'\u26a0\ufe0f', httpStatus: 200, reason: /login\.gaijin\.|sign in.*gaijin|gaijin.*sign in/i.test(md) ? 'login.gaijin.net: login wall' : 'no profile data' };
     }
 
-    const out = parsePlayerProfileMd_(md);
+    const out = wtPerfSpan_('profileParse', () => parsePlayerProfileMd_(md));
     out.httpStatus = 200;
     out.raw = md;   // полк игрока парсер не извлекает; сырой текст — для диагностики
     return out;
@@ -869,21 +903,21 @@ function fetchProfileScraperApi_(nick, keyEntry) {
                   + '&url='     + encodeURIComponent(targetUrl);
   const tag = ' [#' + keyEntry.id + ' sa]';
   try {
-    const res  = UrlFetchApp.fetch(proxyUrl, { muteHttpExceptions: true });
+    const res  = wtPerfSpan_('profileHttpScraperApi', () => UrlFetchApp.fetch(proxyUrl, { muteHttpExceptions: true }));
     const code = res.getResponseCode();
     if (code !== 200) {
-      const body  = res.getContentText();
+      const body  = wtPerfSpan_('profileResponse', () => res.getContentText());
       const fault = classifyProxyFailure_('scraperapi', code, body);
       log_('ScraperAPI HTTP ' + code + tag + ' for ' + nick + ' | ' + (fault || 'no-verdict') +
            ' | ' + body.substring(0, 200).replace(/\n/g, ' '));
       return { ok:false, status:'\u26a0\ufe0f', keyFault: fault, httpStatus: code, reason: 'HTTP ' + code, retryAfterMs: profileRetryAfter_(res, body) };
     }
-    const html = res.getContentText();
+    const html = wtPerfSpan_('profileResponse', () => res.getContentText());
     if (!html.includes('user-stat__list')) {
       log_('ScraperAPI: no profile structure for ' + nick + tag);
       return { ok:false, status:'\u26a0\ufe0f', httpStatus: 200, reason: /login\.gaijin\.|sign in.*gaijin|gaijin.*sign in/i.test(html) ? 'login.gaijin.net: login wall' : 'no profile data' };
     }
-    const out = parsePlayerProfileHtml_(html);
+    const out = wtPerfSpan_('profileParse', () => parsePlayerProfileHtml_(html));
     if (out) out.httpStatus = 200;
     if (out && out.ok) out.raw = html;
     return out;
@@ -990,14 +1024,15 @@ function extractStatList_(html, tabClass) {
 // Возвращает количество ОБРАБОТАННЫХ игроков (успех или нет) — им
 // вызывающая сторона двигает PROF_INDEX / INIT_INDEX.
 function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs, guarded) {
-  migrateActivityLogSchema_(ss); // self-heal — cheap no-op once already migrated
+  wtPerfSpan_('activitySchema', () => migrateActivityLogSchema_(ss));
   const sheet   = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const lastRow = sheet.getLastRow();
   const tsStr   = fmtTs_(now);
 
   const existing = lastRow > 1
-    ? sheet.getRange(2, 1, lastRow - 1, AL_COLS).getValues()
+    ? wtPerfSpan_('activityRead', () => sheet.getRange(2, 1, lastRow - 1, AL_COLS).getValues())
     : [];
+  wtPerfCount_('activityRowsRead', existing.length);
 
   const nickIdx = {};
   existing.forEach((r, i) => { nickIdx[r[AL.NICK]] = i; });
@@ -1011,17 +1046,19 @@ function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs,
   // ── Проход 1 ──────────────────────────────────────────────────
   for (let i = 0; i < nicks.length; i++) {
     if (outOfTime()) {
+      wtPerfCount_('profileBudgetStops');
       log_('fetchAndUpdateActivityLog_: time budget reached at ' + attempted.length + '/' + nicks.length +
            ' — remainder deferred to next batch trigger');
       break;
     }
     const nick = nicks[i];
-    result[nick] = fetchPlayerProfile_(nick);
-    if (guarded && profileBatchObserve_(result[nick], nick)) { sourcePaused = true; break; }
+    result[nick] = wtPerfSpan_('profileFirst', () => fetchPlayerProfile_(nick));
+    if (guarded && wtPerfSpan_('profileGuard', () => profileBatchObserve_(result[nick], nick))) { sourcePaused = true; break; }
     attempted.push(nick);
-    if (i < nicks.length - 1) Utilities.sleep(CONFIG.PROFILE_DELAY_MS);
+    if (i < nicks.length - 1) wtPerfSleep_(CONFIG.PROFILE_DELAY_MS);
   }
 
+  if (sourcePaused) wtPerfCount_('profileSourcePauses');
   if (!attempted.length) return 0;
 
   // ── Проход 2: ретрай по промахам, одна попытка ────────────────
@@ -1029,11 +1066,15 @@ function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs,
   if (failed.length && !sourcePaused) {
     log_('fetchAndUpdateActivityLog_: ретрай ' + failed.length + ' из ' + attempted.length);
     for (let j = 0; j < failed.length; j++) {
-      if (outOfTime()) { log_('ретрай прерван по времени на ' + j + '/' + failed.length); break; }
-      const r = fetchPlayerProfile_(failed[j]);
-      if (guarded && profileBatchObserve_(r, failed[j])) { sourcePaused = true; break; }
+      if (outOfTime()) { wtPerfCount_('profileBudgetStops'); log_('ретрай прерван по времени на ' + j + '/' + failed.length); break; }
+      const r = wtPerfSpan_('profileRetry', () => fetchPlayerProfile_(failed[j]));
+      if (guarded && wtPerfSpan_('profileGuard', () => profileBatchObserve_(r, failed[j]))) {
+        wtPerfCount_('profileSourcePauses');
+        sourcePaused = true;
+        break;
+      }
       if (r && r.ok) result[failed[j]] = r;   // промах второго прохода первый не портит
-      if (j < failed.length - 1) Utilities.sleep(CONFIG.PROFILE_DELAY_MS);
+      if (j < failed.length - 1) wtPerfSleep_(CONFIG.PROFILE_DELAY_MS);
     }
   }
 
@@ -1058,19 +1099,22 @@ function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs,
   // ── Запись ────────────────────────────────────────────────────
   const toUpdate = {};
   const toAppend = [];
-  attempted.forEach(function (nick) {
+  wtPerfSpan_('profileBuildRows', () => attempted.forEach(function (nick) {
     const row = buildALogRow_(nick, result[nick], tsStr, existing[nickIdx[nick]], isCycleShift);
     if (nickIdx[nick] !== undefined) toUpdate[nickIdx[nick]] = row;
     else                            toAppend.push(row);
-  });
+  }));
 
   Object.keys(toUpdate).forEach(idx => {
-    sheet.getRange(parseInt(idx) + 2, 1, 1, AL_COLS).setValues([toUpdate[idx]]);
+    wtPerfSpan_('activityWrite', () => sheet.getRange(parseInt(idx) + 2, 1, 1, AL_COLS).setValues([toUpdate[idx]]));
+    wtPerfCount_('playersWritten');
   });
 
   if (toAppend.length > 0) {
-    sheet.getRange(sheet.getLastRow() + 1, 1, toAppend.length, AL_COLS).setValues(toAppend);
+    wtPerfSpan_('activityWrite', () => sheet.getRange(sheet.getLastRow() + 1, 1, toAppend.length, AL_COLS).setValues(toAppend));
+    wtPerfCount_('playersWritten', toAppend.length);
   }
+  wtPerfCount_('profilesSavedOk', okCount);
 
   log_('ActivityLog: updated=' + Object.keys(toUpdate).length + ', new=' + toAppend.length +
        ', успешных ' + okCount + ' из ' + attempted.length);
@@ -1186,7 +1230,7 @@ function fetchReplaysForPlayer_(nick, limit, page, gameType) {
   };
 
   try {
-    const res = UrlFetchApp.fetch(url, {
+    const res = wtPerfSpan_(page > 1 ? 'replayHttpDeep' : 'replayHttpHead', () => UrlFetchApp.fetch(url, {
       method:      'post',
       contentType: 'application/json',
       headers: {
@@ -1195,13 +1239,13 @@ function fetchReplaysForPlayer_(nick, limit, page, gameType) {
       },
       payload:            JSON.stringify(payload),
       muteHttpExceptions: true,
-    });
+    }));
 
     const code = res.getResponseCode();
     if (code !== 200) return { ok:false, error: 'HTTP ' + code };
 
     let json;
-    try { json = JSON.parse(res.getContentText()); }
+    try { json = wtPerfSpan_('replayResponse', () => JSON.parse(res.getContentText())); }
     catch(e) { return { ok:false, error: 'Invalid JSON response' }; }
 
     if (!json.items) {
@@ -1224,15 +1268,20 @@ function fetchReplaysForPlayer_(nick, limit, page, gameType) {
  * Silently no-ops if GAIJIN_COOKIES is empty (nothing to do, no error).
  */
 function runLastSeenRefresh() {
+  return wtPerfRun_('runLastSeenRefresh', runLastSeenRefresh_);
+}
+
+function runLastSeenRefresh_() {
   try {
     if (!CONFIG.GAIJIN_COOKIES) {
+      wtPerfFields_({ outcome: 'disabled' });
       log_('runLastSeenRefresh: GAIJIN_COOKIES empty, skipping (Signal 2 disabled)');
       return;
     }
 
     const ss    = SpreadsheetApp.getActiveSpreadsheet();
-    const nicks = getLatestNicks_(ss);
-    if (!nicks.length) { log_('runLastSeenRefresh: no members in Snapshots'); return; }
+    const nicks = wtPerfSpan_('latestRoster', () => getLatestNicks_(ss));
+    if (!nicks.length) { wtPerfFields_({ outcome: 'noRoster' }); log_('runLastSeenRefresh: no members in Snapshots'); return; }
 
     const today         = fmtDateOnly_(new Date());
     const lastFullDate  = getConfig_(ss, 'last_replay_full_date') || '';
@@ -1257,6 +1306,7 @@ function runLastSeenRefresh() {
 
     runLastSeenRefreshBatch();
   } catch (e) {
+    wtPerfFields_({ outcome: 'error' });
     log_('runLastSeenRefresh ERROR: ' + e);
   }
 }
@@ -1267,16 +1317,32 @@ function runLastSeenRefresh() {
  * Batch size differs accordingly (full pass does more work per player).
  */
 function runLastSeenRefreshBatch() {
+  return wtPerfRun_('runLastSeenRefreshBatch', runLastSeenRefreshBatch_);
+}
+
+function runLastSeenRefreshBatch_() {
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) {
+  if (!wtPerfSpan_('scriptLock', () => lock.tryLock(5000))) {
+    wtPerfFields_({ outcome: 'lockBusy' });
     log_('runLastSeenRefreshBatch: locked, will retry next trigger');
     return;
   }
+  const acquired = Date.now();
+  try {
+    wtPerfSpan_('underScriptLock', runLastSeenRefreshBatchLocked_);
+  } finally {
+    wtPerfSpan_('releaseLock', () => lock.releaseLock());
+    wtPerfFields_({ lockHeldMs: Math.max(0, Date.now() - acquired) });
+  }
+}
+
+function runLastSeenRefreshBatchLocked_() {
   try {
     const props     = PropertiesService.getScriptProperties();
     const nicksJson = props.getProperty('LASTSEEN_NICKS');
 
     if (!nicksJson) {
+      wtPerfFields_({ outcome: 'noQueue' });
       stopLastSeenBatchTrigger_();
       log_('runLastSeenRefreshBatch: no batch state, stopping');
       return;
@@ -1287,14 +1353,17 @@ function runLastSeenRefreshBatch() {
     const idx       = parseInt(props.getProperty('LASTSEEN_INDEX') || '0');
     const mode      = props.getProperty('LASTSEEN_MODE') || 'light';
     const batchSize = mode === 'full' ? CONFIG.LASTSEEN_FULL_BATCH_SIZE : CONFIG.LASTSEEN_BATCH_SIZE;
+    wtPerfFields_({ mode: mode === 'full' ? 'full' : 'light', total: total, cursorBefore: idx, cursorAfter: idx });
 
     if (idx >= total) {
+      wtPerfFields_({ outcome: 'complete' });
       stopLastSeenBatchTrigger_();
       log_('runLastSeenRefreshBatch: already complete, cleaning up');
       return;
     }
 
     const batch = nicks.slice(idx, idx + batchSize);
+    wtPerfCount_('playersScheduled', batch.length);
     const end   = Math.min(idx + batchSize, total);
     log_('runLastSeenRefreshBatch [' + mode + ']: ' + (idx+1) + '–' + end + ' of ' + total);
 
@@ -1312,7 +1381,9 @@ function runLastSeenRefreshBatch() {
     }
 
     const newIdx = idx + done;
-    props.setProperty('LASTSEEN_INDEX', newIdx.toString());
+    wtPerfSpan_('cursorWrite', () => props.setProperty('LASTSEEN_INDEX', newIdx.toString()));
+    wtPerfFields_({ cursorAfter: Number.isFinite(newIdx) ? newIdx : null,
+      outcome: newIdx >= total ? 'complete' : done < batch.length ? 'partial' : 'ok' });
 
     if (newIdx >= total) {
       stopLastSeenBatchTrigger_();
@@ -1322,9 +1393,8 @@ function runLastSeenRefreshBatch() {
       log_('runLastSeenRefreshBatch: ALL DONE [' + mode + '] — ' + total + ' players');
     }
   } catch (e) {
+    wtPerfFields_({ outcome: 'error' });
     log_('runLastSeenRefreshBatch ERROR: ' + e);
-  } finally {
-    lock.releaseLock();
   }
 }
 
@@ -1344,19 +1414,20 @@ function stopLastSeenBatchTrigger_() {
 // Tracks cookie health in Config sheet so expiry is visible without digging
 // through execution logs.
 function updateLastSeenFromReplay_(ss, nicks) {
-  migrateActivityLogSchema_(ss); // defensive — this runs on its own trigger, don't assume profile fetch ran first
+  wtPerfSpan_('activitySchema', () => migrateActivityLogSchema_(ss));
   const alogSh  = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const lastRow = alogSh.getLastRow();
   if (lastRow <= 1) return;
 
-  const alogData = alogSh.getRange(2, 1, lastRow-1, AL_COLS).getValues();
+  const alogData = wtPerfSpan_('activityRead', () => alogSh.getRange(2, 1, lastRow-1, AL_COLS).getValues());
+  wtPerfCount_('activityRowsRead', alogData.length);
   const nickIdx  = {};
   alogData.forEach((r, i) => { nickIdx[r[AL.NICK]] = i; });
 
   let failures = 0;
   let updated  = 0;
 
-  nicks.forEach((nick, i) => {
+  wtPerfSpan_('replayPlayers', () => nicks.forEach((nick, i) => {
     const result = fetchReplaysForPlayer_(nick, 1, 1); // cheapest possible request
     if (!result.ok) {
       failures++;
@@ -1368,11 +1439,11 @@ function updateLastSeenFromReplay_(ss, nicks) {
         const existing = alogData[idx][AL.SEEN];
         const merged   = mergeLastSeen_(existing, candidate);
         if (merged !== existing) {
-          alogSh.getRange(idx + 2, AL.SEEN + 1).setValue(merged);
+          wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.SEEN + 1).setValue(merged));
           updated++;
         }
       }
-      setReplaySeenBoundary_(nick, candidate); // keep the replay-only marker fresh too
+      wtPerfSpan_('replayBoundary', () => setReplaySeenBoundary_(nick, candidate));
       // ⚠️ Deliberately NOT touching AL.LAST_REPLAY_ID here. That field gates
       // whether the FULL pass thinks "nothing changed, skip classification".
       // If the light pass advanced it too, the full pass could see a match
@@ -1381,14 +1452,16 @@ function updateLastSeenFromReplay_(ss, nicks) {
 
       const uid = extractUidFromReplay_(result.items[0], nick);
       if (uid) {
-        rememberUid_(nick, uid);
+        wtPerfSpan_('replayIdentity', () => rememberUid_(nick, uid));
         if (idx !== undefined && !alogData[idx][AL.ID]) {
-          alogSh.getRange(idx + 2, AL.ID + 1).setValue(uid);
+          wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.ID + 1).setValue(uid));
         }
       }
-    }
-    if (i < nicks.length - 1) Utilities.sleep(150); // be gentle, not a paid API
-  });
+    } else wtPerfCount_('playersEmpty');
+    if (i < nicks.length - 1) wtPerfSleep_(150);
+  }));
+  wtPerfCount_('playersFailed', failures);
+  wtPerfCount_('playersSeenWritten', updated);
 
   if (failures === nicks.length) {
     setConfig_(ss, 'replay_cookies_status', 'expired? (' + failures + '/' + nicks.length + ' failed)');
@@ -1450,12 +1523,13 @@ function ensureActivityLogRows_(ss, nicks) {
 }
 
 function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
-  migrateActivityLogSchema_(ss);
+  wtPerfSpan_('activitySchema', () => migrateActivityLogSchema_(ss));
   const alogSh  = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const lastRow = alogSh.getLastRow();
   if (lastRow <= 1) return;
 
-  const alogData = alogSh.getRange(2, 1, lastRow-1, AL_COLS).getValues();
+  const alogData = wtPerfSpan_('activityRead', () => alogSh.getRange(2, 1, lastRow-1, AL_COLS).getValues());
+  wtPerfCount_('activityRowsRead', alogData.length);
   const nickIdx  = {};
   alogData.forEach((r, i) => { nickIdx[r[AL.NICK]] = i; });
 
@@ -1467,7 +1541,7 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
   let skippedQty  = 0; // last_replay_id matched — confirmed unchanged, nothing to recompute
   let processed   = 0; // сколько ников реально обработали — по нему двигается батч
 
-  nicks.forEach((nick, i) => {
+  wtPerfSpan_('replayPlayers', () => nicks.forEach((nick, i) => {
     // Бюджет времени вместо жёсткого потолка страниц. Потолок страниц —
     // предохранитель от бесконечного листания, а не способ уложиться в
     // лимит GAS: он одинаково бил и по тем, кому нужно две страницы, и по
@@ -1482,18 +1556,19 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
     const firstPage = fetchReplaysForPlayer_(nick, 20, 1);
     if (!firstPage.ok) {
       failures++;
-      if (i < nicks.length - 1) Utilities.sleep(150);
+      if (i < nicks.length - 1) wtPerfSleep_(150);
       return;
     }
     if (!firstPage.items.length) {
-      if (i < nicks.length - 1) Utilities.sleep(150);
+      wtPerfCount_('playersEmpty');
+      if (i < nicks.length - 1) wtPerfSleep_(150);
       return; // genuinely no replays ever for this player
     }
 
     const newestId = firstPage.items[0].sessionIdHex;
     if (prevReplayId && newestId === prevReplayId) {
       skippedQty++;
-      if (i < nicks.length - 1) Utilities.sleep(150);
+      if (i < nicks.length - 1) wtPerfSleep_(150);
       return; // confirmed unchanged since last check — nothing to update
     }
 
@@ -1504,7 +1579,7 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
     // бои до вступления в клан активности не дают, и читать их незачем.
     // START_CYCLE пишет движок очков, а он теперь считает после каждого
     // снимка — так что у новичка якорь появляется в первые же минуты.
-    const boundaryStr  = getReplaySeenBoundary_(nick);
+    const boundaryStr  = wtPerfSpan_('replayBoundary', () => getReplaySeenBoundary_(nick));
     let   boundaryDate = boundaryStr ? parseTs_(boundaryStr) : null;
     let   firstPass    = false;
     if (!boundaryDate) {
@@ -1564,20 +1639,20 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
     if (idx !== undefined) {
       const existing = alogData[idx][AL.SEEN];
       const merged   = mergeLastSeen_(existing, latestEnd);
-      if (merged !== existing) alogSh.getRange(idx + 2, AL.SEEN + 1).setValue(merged);
+      if (merged !== existing) wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.SEEN + 1).setValue(merged));
     }
     // Метка сдвигается ДО записи боёв, и порядок теперь принципиален.
     // Слияние стало сложением: если упасть между записью значений и записью
     // метки, следующий проход прочитает тот же отрезок ещё раз и прибавит
     // его повторно — задвоение, которое ничем не видно. При нынешнем порядке
     // падение теряет отрезок: недосчёт, который чинится глубоким проходом.
-    setReplaySeenBoundary_(nick, latestEnd); // advance the replay-only marker
+    wtPerfSpan_('replayBoundary', () => setReplaySeenBoundary_(nick, latestEnd));
 
     const uid = extractUidFromReplay_(allItems[0], nick);
     if (uid) {
-      rememberUid_(nick, uid);
+      wtPerfSpan_('replayIdentity', () => rememberUid_(nick, uid));
       if (idx !== undefined && !alogData[idx][AL.ID]) {
-        alogSh.getRange(idx + 2, AL.ID + 1).setValue(uid);
+        wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.ID + 1).setValue(uid));
       }
     }
 
@@ -1668,19 +1743,19 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
       let typesStr = String(alogData[idx][AL.BATTLES_TYPES] || '');
       if (alogSh.getMaxColumns() >= AL_COLS) {
         typesStr = mergeBattleTypes_(typesStr, typesByCycle, fullyCovered, fromCycle);
-        alogSh.getRange(idx + 2, AL.BATTLES_TYPES + 1).setNumberFormat('@').setValue(typesStr);
+        wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.BATTLES_TYPES + 1).setNumberFormat('@').setValue(typesStr));
       }
 
       const spec = computeSpecialization_(decodeBattleTypes_(typesStr));
       const specStr = spec ? (spec.icon + ' ' + spec.label) : (SPEC_UNAVAILABLE + ' нет данных');
-      alogSh.getRange(idx + 2, AL.SPEC + 1).setValue(specStr);
-      alogSh.getRange(idx + 2, AL.LAST_REPLAY_ID + 1).setNumberFormat('@').setValue(newestId);
-      const prevBattles = alogSh.getRange(idx + 2, AL.REPLAY_BATTLES + 1).getValue();
+      wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.SPEC + 1).setValue(specStr));
+      wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.LAST_REPLAY_ID + 1).setNumberFormat('@').setValue(newestId));
+      const prevBattles = wtPerfSpan_('activityRead', () => alogSh.getRange(idx + 2, AL.REPLAY_BATTLES + 1).getValue());
       // В окно кладём ВСЁ прочитанное, а не только свежий отрезок: окно —
       // это «что видно за последние циклы», и по нему же Player Detail и
       // Report сверяются с накопителем. Отрезок здесь сделал бы окно
       // заведомо меньше правды.
-      alogSh.getRange(idx + 2, AL.REPLAY_BATTLES + 1).setNumberFormat('@').setValue(encodeReplayBattles_(allByCycle));
+      wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.REPLAY_BATTLES + 1).setNumberFormat('@').setValue(encodeReplayBattles_(allByCycle)));
       // Аккумулятор: сливаем свежие подтверждения с накопленными. Окно
       // REPLAY_BATTLES хранит 5 циклов и стирает остальное, а blind-flat
       // может потребовать доказательство «был онлайн» много циклов спустя.
@@ -1699,7 +1774,7 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
       // стало ЗАТИРАТЬ накопленное: пока цикл текущий, потери не видно, а на
       // смене цикла закрытый схлопывался до огрызка последнего прохода —
       // 30 боёв превращались в 10. Максимум не теряет и не задваивает.
-      const prevSeen   = alogSh.getRange(idx + 2, AL.REPLAY_SEEN_CYCLES + 1).getValue();
+      const prevSeen   = wtPerfSpan_('activityRead', () => alogSh.getRange(idx + 2, AL.REPLAY_SEEN_CYCLES + 1).getValue());
       const prevWinMap = decodeReplayBattlesSafe_(prevBattles);
       const accMap     = decodeReplayBattlesSafe_(prevSeen);
       Object.keys(prevWinMap).forEach(function (c) {
@@ -1708,8 +1783,8 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
       const withWindow = Object.keys(accMap).map(Number)
         .sort(function (a, b) { return b - a; })
         .map(function (c) { return c + ':' + accMap[c]; }).join('|');
-      alogSh.getRange(idx + 2, AL.REPLAY_SEEN_CYCLES + 1)
-        .setNumberFormat('@').setValue(mergeReplaySeen_(withWindow, byCycle, fullyCovered));
+      wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.REPLAY_SEEN_CYCLES + 1)
+        .setNumberFormat('@').setValue(mergeReplaySeen_(withWindow, byCycle, fullyCovered)));
 
       // Разрез по режимам. Пишем только если колонка в листе уже есть:
       // схема расширяется migrateActivityLogToV4(), и до его запуска
@@ -1717,19 +1792,25 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
       // за собой весь проход. Пропуск виден в логе, данные не теряются —
       // следующий проход допишет.
       if (alogSh.getMaxColumns() >= AL_COLS) {
-        const prevModes = alogSh.getRange(idx + 2, AL.BATTLES_MODES + 1).getValue();
-        alogSh.getRange(idx + 2, AL.BATTLES_MODES + 1)
-          .setNumberFormat('@').setValue(mergeBattleModes_(prevModes, modesByCycle, fullyCovered));
+        const prevModes = wtPerfSpan_('activityRead', () => alogSh.getRange(idx + 2, AL.BATTLES_MODES + 1).getValue());
+        wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.BATTLES_MODES + 1)
+          .setNumberFormat('@').setValue(mergeBattleModes_(prevModes, modesByCycle, fullyCovered)));
       } else if (!modesWarned) {
         modesWarned = true;
         log_('runDailyReplayAnalysis_: лист уже, чем AL_COLS — разрез по режимам ' +
              'не пишется. Запусти migrateActivityLogToV4().');
       }
+      wtPerfCount_('playersWritten');
     }
 
     updated++;
-    if (i < nicks.length - 1) Utilities.sleep(150);
-  });
+    if (i < nicks.length - 1) wtPerfSleep_(150);
+  }));
+  wtPerfCount_('playersProcessed', processed);
+  wtPerfCount_('playersUnchanged', skippedQty);
+  wtPerfCount_('playersFailed', failures);
+  wtPerfCount_('playersCaughtUp', caughtUpQty);
+  wtPerfCount_('playersCapped', cappedQty);
 
   if (failures === nicks.length) {
     setConfig_(ss, 'replay_cookies_status', 'expired? (' + failures + '/' + nicks.length + ' failed)');
