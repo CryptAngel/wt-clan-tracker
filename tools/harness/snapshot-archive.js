@@ -12,15 +12,7 @@ function fixture() {
   const run = source => vm.runInContext(source, project.ctx);
   const data = source => JSON.parse(run(`JSON.stringify(${source})`));
   const books = new Map();
-  let creates = 0;
-  project.ctx.SpreadsheetApp.create = () => {
-    const book = makeGas().state.ss.api;
-    const id = 'cold-' + ++creates;
-    book.getId = () => id;
-    book.insertSheet('Sheet1');
-    books.set(id, book);
-    return book;
-  };
+  project.ctx.SpreadsheetApp.create = () => { throw new Error('создание внешнего архива'); };
   project.ctx.SpreadsheetApp.openById = id => {
     if (!books.has(id)) throw new Error('archive unavailable');
     return books.get(id);
@@ -78,18 +70,36 @@ function fixture() {
     var props = PropertiesService.getScriptProperties();
     var originalKeys = snapshotArchiveHotRows_(ss).map(snapshotArchiveKey_).sort();
   `);
-  return { project, books, run, data, get creates() { return creates; } };
+  return { project, books, run, data };
 }
 
 function assertOriginal({ data }) {
   assert.deepEqual(data('snapshotHistoryRows_(ss).map(snapshotArchiveKey_).sort()'), data('originalKeys'));
 }
 
+function prepareLegacy({ project, books, run }) {
+  const book = makeGas().state.ss.api;
+  book.getId = () => 'cold-legacy';
+  book.getUrl = () => 'https://example.invalid/legacy';
+  books.set(book.getId(), book);
+  const source = book.insertSheet(run('SNAPSHOT_ARCHIVE.LEGACY_SHEET'));
+  source.getRange(1, 1, 1, 6).setValues([run('snapshotArchiveHeader_(ss)')]);
+  project.ctx.legacySource = source;
+  run(`props.setProperties({
+    [SNAPSHOT_ARCHIVE.ID_KEY]: 'cold-legacy',
+    [SNAPSHOT_ARCHIVE.LAST_ROW_KEY]: '1',
+    [SNAPSHOT_ARCHIVE.MAX_TS_KEY]: '-8640000000000000',
+  });
+  runSnapshotArchive();`);
+  return source;
+}
+
 {
   const test = fixture();
   const { run, data } = test;
   const dryRun = data('dryRunSnapshotArchive()');
-  assert.equal(test.creates, 0);
+  assert.equal(run('ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET)'), null);
+  assert.equal(run('snapshotArchiveConfigured_()'), false);
   assert.equal(dryRun.candidateRows, 6);
   assert.equal(dryRun.removedRows, 0);
   assertOriginal(test);
@@ -113,13 +123,18 @@ function assertOriginal({ data }) {
   assert.equal(retry.removedRows, 6);
   const noChanges = data('runSnapshotArchive()');
   assert.equal(noChanges.removedRows, 0);
-  assert.equal(test.creates, 1);
   assert.deepEqual(data('snapshotArchiveHotRows_(ss).map(r => r[SC.NICK])'),
     ['cycle-zero', 'Alpha', 'Bravo', 'Charlie', 'Delta', 'Alpha', 'Bravo', 'Charlie', 'Delta', 'cutoff', 'Partial', 'Partial']);
   assert.equal(run('snapshotHistoryRows_(ss, { nick: "=legacy" }).length'), 4);
   assertOriginal(test);
 
-  const bound = run('snapshotArchiveOpen_(ss, false)');
+  const bound = run('snapshotArchiveOpen_(ss)');
+  assert.equal(bound, run('ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET)'));
+  assert.equal(bound.getMaxColumns(), 6);
+  assert.equal(bound.isSheetHidden(), true);
+  assert.equal(run('systemSheets_().includes(SNAPSHOT_ARCHIVE.SHEET)'), true);
+  assert.equal(run('props.getProperty(SNAPSHOT_ARCHIVE.ID_KEY)'), run('ss.getId()'));
+  assert.equal(retry.archiveUrl, run('ss.getUrl()') + '#gid=' + bound.getSheetId());
   const last = bound.getLastRow();
   const tail = bound.getRange(last, 1, 1, 6).getValues();
   bound.deleteRow(last);
@@ -136,12 +151,11 @@ function assertOriginal({ data }) {
   assert.throws(() => run('runSnapshotArchive()'), /неверная версия или исходная таблица/);
   bound.getRange(1, 2).setValue('source:' + run('ss.getId()'));
 
-  const id = run('props.getProperty(SNAPSHOT_ARCHIVE.ID_KEY)');
-  const savedBook = test.books.get(id);
-  test.books.delete(id);
+  const readCold = bound.getRange;
+  bound.getRange = () => { throw new Error('archive unavailable'); };
   assert.throws(() => run('snapshotHistoryRows_(ss)'), /archive unavailable/);
   assert.equal(run('snapshotHistoryRows_(ss, { fromMs: cycleStartMs_(current - 1) }).length'), 2);
-  test.books.set(id, savedBook);
+  bound.getRange = readCold;
 
   const hot = run('hot');
   const getRange = hot.getRange;
@@ -173,20 +187,138 @@ function assertOriginal({ data }) {
   assert.equal(restored.restoredRows, 6);
   assert.equal(run('snapshotArchiveConfigured_()'), false);
   assert.equal(literalEscaped, true);
-  assert.equal(test.books.has(id), true);
+  assert.equal(run('ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET)'), bound);
   assertOriginal(test);
+
+  const restoreRange = hot.getRange;
+  hot.getRange = getRange;
+  const rearchived = data('runSnapshotArchive()');
+  assert.equal(rearchived.newChunks, 0);
+  assert.equal(rearchived.removedRows, 6);
+  assert.equal(run('snapshotArchiveAutoEnabled_()'), true);
+  assertOriginal(test);
+
+  hot.getRange = restoreRange;
+  run('restoreSnapshotArchive()');
+  hot.getRange = getRange;
+  run(`var removedNickRow = snapshotArchiveHotRows_(ss).findIndex(row => row[SC.NICK] === 'departed') + 2;
+    hot.deleteRow(removedNickRow);`);
+  const staleHot = data('snapshotArchiveHotRows_(ss)');
+  const staleCold = data('ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET).getDataRange().getValues()');
+  assert.throws(() => run('runSnapshotArchive()'), /отключённый архив отличается/);
+  assert.equal(run('snapshotArchiveConfigured_()'), false);
+  assert.deepEqual(data('snapshotArchiveHotRows_(ss)'), staleHot);
+  assert.deepEqual(data('ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET).getDataRange().getValues()'), staleCold);
 }
 
 {
   const test = fixture();
   const { project, run, data } = test;
-  let flushes = 0;
   project.ctx.SpreadsheetApp.flush = () => {
-    if (++flushes === 2) run('snapshotArchiveOpen_(ss, false).getRange(2, 5).setValue("[]")');
+    run(`if (snapshotArchiveConfigured_()) {
+      snapshotArchiveOpen_(ss).getRange(2, 5).setValue('[]');
+    }`);
   };
   assert.throws(() => run('runSnapshotArchive()'), /записанные блоки не прошли сверку/);
   assert.equal(run('snapshotArchiveAutoEnabled_()'), false);
   assert.deepEqual(data('snapshotArchiveHotRows_(ss).map(snapshotArchiveKey_).sort()'), data('originalKeys'));
+}
+
+{
+  const test = fixture();
+  const { project, books, run, data } = test;
+  const source = prepareLegacy(test);
+  assertOriginal(test);
+  assert.equal(run('ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET)'), null);
+  assert.equal(run('snapshotArchiveOpen_(ss)'), source);
+  run(`
+    // Тот же масштаб, что у внешнего архива в рабочей таблице.
+    var entries = [];
+    for (let i = 0; i < 830; i++) {
+      const count = i < 72 ? 6 : 5;
+      const rows = Array.from({ length: count }, (_, minute) => {
+        const row = snap(current - 18, minute, 'Fixture ' + i);
+        row.splice(SC.NICK, 1);
+        return row;
+      });
+      entries.push(['chunk', current - 18, JSON.stringify('Fixture ' + i), count, JSON.stringify(rows), '']);
+    }
+    snapshotArchiveAppend_(legacySource, entries);
+    snapshotArchiveRename_(ss, '=legacy', 'Renamed');
+    var previousCheckpoint = props.getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY);
+    snapshotArchivePurge_(ss, ['departed']);
+    // Записанная и проверенная строка успела сохраниться до отметки.
+    props.setProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY, previousCheckpoint);
+  `);
+  const archiveBefore = source.getDataRange().getValues();
+  assert.equal(archiveBefore.length - 1, 835);
+  assert.equal(archiveBefore.slice(1).reduce((count, row) => count + (row[3] || 0), 0), 4228);
+  const hotBefore = data('snapshotArchiveHotRows_(ss).map(snapshotArchiveKey_)');
+  const historyBefore = data('snapshotHistoryRows_(ss).map(snapshotArchiveKey_)');
+  const propsBefore = data('props.getProperties()');
+  assert.equal(run('snapshotHistoryRows_(ss, { nick: "Renamed" }).length'), 4);
+  assert.equal(run('snapshotHistoryRows_(ss, { nick: "departed" }).length'), 0);
+
+  project.ctx.SpreadsheetApp.flush = () => { throw new Error('copy interrupted'); };
+  assert.throws(() => run('migrateSnapshotArchiveToSheet()'), /copy interrupted/);
+  const target = run('ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET)');
+  const prefix = target.getLastRow();
+  assert.ok(prefix > 1 && prefix < archiveBefore.length);
+  assert.deepEqual(target.getDataRange().getValues(), archiveBefore.slice(0, prefix));
+  assert.deepEqual(data('props.getProperties()'), propsBefore);
+  assert.deepEqual(data('snapshotHistoryRows_(ss).map(snapshotArchiveKey_)'), historyBefore);
+
+  project.ctx.SpreadsheetApp.flush = () => {};
+  const check = target.getRange(2, 5);
+  check.setValue('постороннее содержимое');
+  assert.throws(() => run('migrateSnapshotArchiveToSheet()'), /локальный лист не совпадает/);
+  assert.equal(check.getValue(), 'постороннее содержимое');
+  assert.equal(target.getLastRow(), prefix);
+  assert.deepEqual(data('props.getProperties()'), propsBefore);
+  check.setValue(archiveBefore[1][4]);
+
+  const getRange = target.getRange;
+  target.getRange = function (row, ...rest) {
+    const range = getRange(row, ...rest);
+    if (row <= prefix) range.setValues = () => { throw new Error('повторная запись совпавшего префикса'); };
+    return range;
+  };
+  const migrated = data('migrateSnapshotArchiveToSheet()');
+  assert.equal(migrated.migrated, true);
+  assert.equal(migrated.archiveRows, 835);
+  assert.equal(migrated.committedRow, archiveBefore.length - 1);
+  assert.equal(migrated.archiveUrl, run('ss.getUrl()') + '#gid=' + target.getSheetId());
+  assert.equal(target.isSheetHidden(), true);
+  assert.equal(target.getMaxColumns(), 6);
+  const idKey = run('SNAPSHOT_ARCHIVE.ID_KEY');
+  assert.deepEqual(data('props.getProperties()'), { ...propsBefore, [idKey]: run('ss.getId()') });
+  assert.deepEqual(target.getDataRange().getValues(), archiveBefore);
+  assert.deepEqual(source.getDataRange().getValues(), archiveBefore);
+  assert.deepEqual(data('snapshotArchiveHotRows_(ss).map(snapshotArchiveKey_)'), hotBefore);
+
+  books.delete('cold-legacy');
+  assert.deepEqual(data('snapshotHistoryRows_(ss).map(snapshotArchiveKey_)'), historyBefore);
+  assert.deepEqual(data('migrateSnapshotArchiveToSheet()'), { ...migrated, migrated: false });
+  assert.deepEqual(target.getDataRange().getValues(), archiveBefore);
+}
+
+{
+  const test = fixture();
+  const { project, run, data } = test;
+  const source = prepareLegacy(test);
+  const sourceRows = source.getLastRow();
+  const openById = project.ctx.SpreadsheetApp.openById;
+  // Читатель успел выбрать внешний ID, пока миграция и запись не завершились.
+  project.ctx.SpreadsheetApp.openById = id => {
+    project.ctx.SpreadsheetApp.openById = openById;
+    run(`migrateSnapshotArchiveToSheet();
+      snapshotArchiveRename_(ss, '=legacy', 'Renamed');`);
+    return openById(id);
+  };
+  assertOriginal(test);
+  assert.equal(run('snapshotArchiveOpen_(ss).getLastRow()'), sourceRows + 1);
+  assert.equal(source.getLastRow(), sourceRows);
+  assert.equal(data('snapshotHistoryRows_(ss, { nick: "Renamed" })').length, 4);
 }
 
 {
@@ -222,4 +354,4 @@ function assertOriginal({ data }) {
     .some(r => r.some(cell => cell === '=legacy'))`), true);
 }
 
-console.log('Архив Snapshots: перенос, контроль целостности, возобновление, purge, карантин и откат — OK');
+console.log('Архив Snapshots: перенос, миграция, контроль целостности, возобновление, purge, карантин и откат — OK');

@@ -603,6 +603,7 @@ function findLegacySheets() {
   const CONFIRM_DELETE = false; // ← flip to true after reviewing the log, then re-run
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const knownNames = new Set(Object.values(SHEETS));
+  systemSheets_().forEach(function (name) { knownNames.add(name); });
   knownNames.add('🔀 Rename Candidates'); // created dynamically, not in SHEETS
   const allSheets = ss.getSheets().map(s => s.getName());
   const unknown = allSheets.filter(name => !knownNames.has(name));

@@ -1,6 +1,6 @@
 // Версия и настройки кода; переопределения — в ⚙️ Config, секреты — в wt_secrets.gs.
 // Растёт при изменении ядра — вместе с git-тегом и записью в CHANGELOG.md.
-const VERSION = '4.2.16';
+const VERSION = '4.2.17';
 
 const CONFIG = {
   SPREADSHEET_CELL_LIMIT: 20000000,

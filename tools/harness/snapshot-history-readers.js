@@ -1,25 +1,16 @@
-// Один набор снимков до и после переноса строк в отдельную таблицу.
+// Один набор снимков до и после переноса строк на архивный лист.
 'use strict';
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const vm = require('node:vm');
 const { load } = require('./harness');
-const { makeGas } = require('./gas');
 
 const p = load({ secrets: 'example' });
 const run = code => vm.runInContext(code, p.ctx);
 assert.deepEqual(p.loadErrors, []);
 
-const cold = makeGas().state.ss.api;
-cold.getId = () => 'SNAPSHOT_ARCHIVE_TEST';
-cold.insertSheet('Sheet1');
-let coldReads = 0;
-p.ctx.SpreadsheetApp.create = () => cold;
-p.ctx.SpreadsheetApp.openById = id => {
-  assert.equal(id, cold.getId());
-  coldReads++;
-  return cold;
-};
+p.ctx.SpreadsheetApp.create = () => { throw new Error('создание внешнего архива'); };
+p.ctx.SpreadsheetApp.openById = () => { throw new Error('чтение внешнего архива'); };
 p.ctx.Utilities.computeDigest = (_, value) => Array.from(crypto.createHash('sha256').update(value).digest());
 p.ctx.Charts = { ChartType: { LINE: 'line' } };
 p.call('setup');
@@ -86,6 +77,13 @@ const sqrBefore = hasSqR ? json(`[sqrOurRatingsAt_(T.ss, Date.parse(T.ts(17))),
 
 const moved = p.call('runSnapshotArchive');
 assert.ok(moved.removedRows > 0);
+const cold = run('T.sheet(SNAPSHOT_ARCHIVE.SHEET)');
+const readCold = cold.getRange;
+let coldReads = 0;
+cold.getRange = function (row, ...rest) {
+  if (row === 2) coldReads++;
+  return readCold(row, ...rest);
+};
 assert.equal(run(`snapshotArchiveHotRows_(T.ss).some(r => r[SC.NICK] === 'Gone')`), false);
 run(`T.sheet(SHEETS.ACTIVITY_LOG).getRange(1, 1, T.activityBefore.length, AL_COLS).setValues(T.activityBefore);
      SQB_SNAPS_ = null;`);
@@ -93,7 +91,7 @@ assert.equal(json('T.reportFallback()'), fallbackBefore, 'Report без кэша
 assert.equal(json('T.alumni()'), alumniBefore, 'Alumni использует архив для среднего');
 const beforeSimpleEdit = coldReads;
 run(`onEdit(T.detailEdit('Steady'))`);
-assert.equal(coldReads, beforeSimpleEdit, 'простой onEdit не читает отдельную таблицу');
+assert.equal(coldReads, beforeSimpleEdit, 'простой onEdit не читает историю архива');
 run(`onEditInstallable(T.detailEdit('Steady'))`);
 assert.equal(json('T.values(SHEETS.DETAIL)'), detailBefore, 'Player Detail показывает старые циклы');
 assert.equal(json('T.derived()'), pointsBefore, 'очковый пересчёт, Points Review и Report');

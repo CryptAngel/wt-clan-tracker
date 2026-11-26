@@ -2238,7 +2238,7 @@ function onEditInstallable(e) {
     if (!e || !e.source) return;
     const sh = e.range.getSheet();
     if (sh.getName() === SHEETS.DETAIL) {
-      // Простой триггер не может открыть другую таблицу.
+      // История с архивом проверяет контрольные суммы и может занять больше 30 секунд.
       if (snapshotArchiveConfigured_()) playerDetailOnEdit_(e);
       return;
     }
@@ -3819,7 +3819,7 @@ function sheetOrder_() {
 
 function systemSheets_() {
   const maint = (typeof MAINT !== 'undefined') ? MAINT : {};
-  let list = [maint.QUARANTINE_SHEET];
+  let list = [maint.QUARANTINE_SHEET, SNAPSHOT_ARCHIVE.SHEET];
   wtModulesPresent_().forEach(function (m) { list = list.concat(m.systemSheets || []); });
   return list.filter(String);
 }

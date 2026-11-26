@@ -1,12 +1,13 @@
 // Холодный архив Snapshots: копирование с проверкой и чтение общей истории.
-// Старые строки уходят в отдельную таблицу без повторного сжатия.
+// Старые строки уходят на служебный лист без повторного сжатия.
 
 const SNAPSHOT_ARCHIVE = {
   ID_KEY: 'WT_SNAPSHOT_ARCHIVE_ID_V1',
   LAST_ROW_KEY: 'WT_SNAPSHOT_ARCHIVE_LAST_ROW_V1',
   MAX_TS_KEY: 'WT_SNAPSHOT_ARCHIVE_MAX_TS_V1',
   AUTO_KEY: 'WT_SNAPSHOT_ARCHIVE_AUTO_V1',
-  SHEET: 'Snapshot chunks',
+  SHEET: '🗄 Snapshot Archive',
+  LEGACY_SHEET: 'Snapshot chunks',
   VERSION: 'WT Snapshot Archive v1',
   COLS: 6,
   MAX_PAYLOAD: 40000,
@@ -30,31 +31,58 @@ function snapshotArchiveMayContain_(fromMs) {
   return !Number.isFinite(fromMs) || !limit || !Number.isFinite(Number(limit)) || fromMs <= Number(limit);
 }
 
-function snapshotArchiveOpen_(ss, create) {
-  const props = PropertiesService.getScriptProperties();
-  const id = props.getProperty(SNAPSHOT_ARCHIVE.ID_KEY);
-  const header = [SNAPSHOT_ARCHIVE.VERSION, 'source:' + ss.getId(), 'subject', 'count', 'payload', 'sha256'];
-  let archive;
-  if (id) {
-    archive = SpreadsheetApp.openById(id);
-  } else {
-    if (!create) return null;
-    archive = SpreadsheetApp.create(ss.getName() + ' — Snapshot Archive', 1000, SNAPSHOT_ARCHIVE.COLS);
-    archive.getSheets()[0].setName(SNAPSHOT_ARCHIVE.SHEET)
-      .getRange(1, 1, 1, SNAPSHOT_ARCHIVE.COLS).setValues([header]);
-    SpreadsheetApp.flush();
-  }
-  const sheet = archive.getSheetByName(SNAPSHOT_ARCHIVE.SHEET);
+function snapshotArchiveHeader_(ss) {
+  return [SNAPSHOT_ARCHIVE.VERSION, 'source:' + ss.getId(), 'subject', 'count', 'payload', 'sha256'];
+}
+
+function snapshotArchiveCheckHeader_(sheet, header) {
   const actual = sheet && sheet.getRange(1, 1, 1, SNAPSHOT_ARCHIVE.COLS).getValues()[0];
   if (!actual || header.some(function (v, i) { return v !== actual[i]; })) {
     throw new Error('Snapshot Archive: неверная версия или исходная таблица');
   }
-  if (!id) {
-    props.setProperty(SNAPSHOT_ARCHIVE.MAX_TS_KEY, '-8640000000000000');
-    props.setProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY, '1');
-    props.setProperty(SNAPSHOT_ARCHIVE.ID_KEY, archive.getId());
-  }
+}
+
+function snapshotArchiveOpen_(ss, id = PropertiesService.getScriptProperties().getProperty(SNAPSHOT_ARCHIVE.ID_KEY)) {
+  if (!id) return null;
+  const sheet = id === ss.getId() ? ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET) :
+    SpreadsheetApp.openById(id).getSheetByName(SNAPSHOT_ARCHIVE.LEGACY_SHEET);
+  snapshotArchiveCheckHeader_(sheet, snapshotArchiveHeader_(ss));
   return sheet;
+}
+
+function snapshotArchiveUrl_(sheet) {
+  return sheet.getParent().getUrl() + '#gid=' + sheet.getSheetId();
+}
+
+function snapshotArchiveLocalSheet_(ss, sheet, rows) {
+  if (!sheet) {
+    const active = ss.getActiveSheet();
+    sheet = ss.insertSheet(SNAPSHOT_ARCHIVE.SHEET);
+    if (active) active.activate();
+  }
+  if (sheet.getLastColumn() > SNAPSHOT_ARCHIVE.COLS) {
+    throw new Error('Snapshot Archive: на локальном листе есть лишние столбцы с данными');
+  }
+  const cols = sheet.getMaxColumns();
+  const width = SNAPSHOT_ARCHIVE.COLS;
+  if (cols > width) sheet.deleteColumns(width + 1, cols - width);
+  if (cols < width) sheet.insertColumnsAfter(cols, width - cols);
+  const maxRows = sheet.getMaxRows();
+  if (rows > maxRows) sheet.insertRowsAfter(maxRows, rows - maxRows);
+  return sheet;
+}
+
+function snapshotArchiveHideLocal_(ss, sheet) {
+  if (sheet.isSheetHidden()) return;
+  const active = ss.getActiveSheet();
+  if (active && active.getSheetId() === sheet.getSheetId()) {
+    const other = ss.getSheets().find(function (sh) {
+      return sh.getSheetId() !== sheet.getSheetId() && !sh.isSheetHidden();
+    });
+    if (!other) return;
+    other.activate();
+  }
+  sheet.hideSheet();
 }
 
 function snapshotArchiveTsMs_(value) {
@@ -84,19 +112,26 @@ function snapshotArchiveDigest_(entry, rowNumber) {
     Utilities.DigestAlgorithm.SHA_256, serialized, Utilities.Charset.UTF_8));
 }
 
-function snapshotArchiveRead_(sheet) {
-  const byNick = new Map();
-  const purgedThrough = new Map();
-  if (!sheet) return { byNick, purgedThrough, lastRow: 0 };
-  const committed = Number(PropertiesService.getScriptProperties().getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY));
-  const lastRow = sheet.getLastRow();
+function snapshotArchiveCheckCommitted_(lastRow, committed) {
   if (!Number.isInteger(committed) || committed < 1 || lastRow < committed) {
     throw new Error('Snapshot Archive: отсутствуют подтверждённые блоки');
   }
-  if (lastRow === 1) return { byNick, purgedThrough, lastRow };
-  const cells = sheet.getRange(2, 1, lastRow - 1, SNAPSHOT_ARCHIVE.COLS).getValues();
+}
+
+function snapshotArchiveRead_(sheet, committed = Number(PropertiesService.getScriptProperties()
+  .getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY))) {
+  if (!sheet) return { byNick: new Map(), purgedThrough: new Map(), lastRow: 0 };
+  const lastRow = sheet.getLastRow();
+  snapshotArchiveCheckCommitted_(lastRow, committed);
+  const cells = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, SNAPSHOT_ARCHIVE.COLS).getValues() : [];
   wtPerfCount_('snapshotArchiveColdRows', cells.length);
   wtPerfCount_('snapshotArchiveColdCells', cells.length * SNAPSHOT_ARCHIVE.COLS);
+  return snapshotArchiveParse_(cells);
+}
+
+function snapshotArchiveParse_(cells) {
+  const byNick = new Map();
+  const purgedThrough = new Map();
   cells.forEach(function (entry, i) {
     const [kind, cycle, subject, count, payload, hash] = entry;
     const invalid = 'Snapshot Archive: повреждена строка ' + (i + 2);
@@ -130,7 +165,7 @@ function snapshotArchiveRead_(sheet) {
       throw new Error(invalid);
     }
   });
-  return { byNick, purgedThrough, lastRow };
+  return { byNick, purgedThrough, lastRow: cells.length + 1 };
 }
 
 function snapshotArchiveDecode_(chunk, nick) {
@@ -225,8 +260,12 @@ function snapshotHistoryRows_(ss, options) {
 function snapshotArchiveState_(ss, options) {
   if (!snapshotArchiveMayContain_(options.fromMs)) return null;
   return wtPerfSpan_('snapshotArchiveColdRead', function () {
-    const sheet = snapshotArchiveOpen_(ss, false);
-    return sheet ? snapshotArchiveRead_(sheet) : null;
+    const props = PropertiesService.getScriptProperties();
+    // Старый внешний лист доступен после миграции, но новые блоки
+    // увеличивают отметку уже на локальном листе.
+    const committed = Number(props.getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY));
+    const sheet = snapshotArchiveOpen_(ss);
+    return sheet ? snapshotArchiveRead_(sheet, committed) : null;
   });
 }
 
@@ -254,7 +293,7 @@ function snapshotArchiveAppend_(sheet, entries) {
 
 function snapshotArchiveRename_(ss, oldNick, newNick) {
   if (oldNick === newNick) return;
-  const sheet = snapshotArchiveOpen_(ss, false);
+  const sheet = snapshotArchiveOpen_(ss);
   if (!sheet) return;
   const state = snapshotArchiveRead_(sheet);
   if (state.byNick.has(oldNick)) {
@@ -264,7 +303,7 @@ function snapshotArchiveRename_(ss, oldNick, newNick) {
 
 function snapshotArchivePurge_(ss, nicks, hotRows) {
   if (!nicks.length) return;
-  const sheet = snapshotArchiveOpen_(ss, false);
+  const sheet = snapshotArchiveOpen_(ss);
   if (!sheet) return;
   const state = snapshotArchiveRead_(sheet);
   const through = new Map(nicks.map(function (nick) { return [nick, -Infinity]; }));
@@ -428,18 +467,66 @@ function snapshotArchivePrune_(ss, plan, deadline) {
   return removed;
 }
 
+function snapshotArchiveDetached_(ss, sheet, hot) {
+  const checkpoint = PropertiesService.getScriptProperties().getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY);
+  if (sheet.getLastRow() === 0 && checkpoint === null) return snapshotArchiveRead_(null);
+  snapshotArchiveCheckHeader_(sheet, snapshotArchiveHeader_(ss));
+  const state = snapshotArchiveRead_(sheet, Number(checkpoint ?? 1));
+  const counts = new Map();
+  hot.forEach(function (row) {
+    const key = snapshotArchiveKey_(row);
+    counts.set(key, (counts.get(key) || 0) + 1);
+  });
+  let maxMs = -8640000000000000;
+  // После восстановления в горячем листе могли удалить или переименовать
+  // игрока. Подключение прежнего архива не должно вернуть эти строки.
+  state.byNick.forEach(function (chunks, nick) {
+    chunks.forEach(function (chunk) {
+      snapshotArchiveDecode_(chunk, nick).forEach(function (row) {
+        if (!snapshotArchiveTakeCopy_(counts, snapshotArchiveKey_(row))) {
+          throw new Error('Snapshot Archive: отключённый архив отличается от Snapshots. ' +
+            'Переименуйте лист «' + SNAPSHOT_ARCHIVE.SHEET + '», чтобы сохранить его как резервную копию.');
+        }
+        maxMs = Math.max(maxMs, snapshotArchiveTsMs_(row[SC.TS]));
+      });
+    });
+  });
+  state.maxMs = maxMs;
+  return state;
+}
+
+function snapshotArchiveBindLocal_(ss, detached, state) {
+  const sheet = snapshotArchiveLocalSheet_(ss, detached, 1);
+  const header = snapshotArchiveHeader_(ss);
+  if (!state.lastRow) {
+    sheet.getRange(1, 1, 1, SNAPSHOT_ARCHIVE.COLS).setValues([header]);
+    SpreadsheetApp.flush();
+    snapshotArchiveCheckHeader_(sheet, header);
+  }
+  snapshotArchiveHideLocal_(ss, sheet);
+  SpreadsheetApp.flush();
+  const props = PropertiesService.getScriptProperties();
+  props.setProperties({
+    [SNAPSHOT_ARCHIVE.MAX_TS_KEY]: String(state.maxMs ?? -8640000000000000),
+    [SNAPSHOT_ARCHIVE.LAST_ROW_KEY]: String(state.lastRow || 1),
+  });
+  props.setProperty(SNAPSHOT_ARCHIVE.ID_KEY, ss.getId());
+  return sheet;
+}
+
 function snapshotArchiveProcess_(ss, t0, dryRun, create) {
   const deadline = t0 + MAINT.TIME_BUDGET_MS;
   snapshotArchivePreflight_(ss);
   const hot = snapshotArchiveHotRows_(ss);
-  let archive = snapshotArchiveOpen_(ss, false);
-  const state = snapshotArchiveRead_(archive);
+  let archive = snapshotArchiveOpen_(ss);
+  const detached = !archive && create ? ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET) : null;
+  const state = detached ? snapshotArchiveDetached_(ss, detached, hot) : snapshotArchiveRead_(archive);
   const plan = snapshotArchivePlan_(hot, state, getCycleNumber(new Date(t0)));
   const chunks = snapshotArchiveChunks_(plan);
   snapshotArchiveVerifyPlan_(plan, chunks);
   let removed = 0;
   if (!dryRun && Date.now() < deadline && (archive || create)) {
-    archive = archive || snapshotArchiveOpen_(ss, true);
+    archive = archive || snapshotArchiveBindLocal_(ss, detached, state);
     const props = PropertiesService.getScriptProperties();
     if (state.lastRow > Number(props.getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY))) {
       // После обрыва между записью и отметкой блоки можно переиспользовать,
@@ -477,7 +564,7 @@ function snapshotArchiveProcess_(ss, t0, dryRun, create) {
     removedRows: removed,
     remainingRows: plan.candidates.length - removed,
     historyVerified: true,
-    archiveUrl: archive ? archive.getParent().getUrl() : null,
+    archiveUrl: archive ? snapshotArchiveUrl_(archive) : null,
   };
   Logger.log('Snapshot Archive ' + JSON.stringify(result));
   return result;
@@ -487,7 +574,7 @@ function snapshotArchiveWithLock_(dryRun) {
   const lock = LockService.getScriptLock();
   if (!lock.tryLock(5000)) throw new Error('Snapshot Archive: занято другим процессом');
   try {
-    return snapshotArchiveProcess_(SpreadsheetApp.getActiveSpreadsheet(), Date.now(), dryRun, !dryRun);
+    return snapshotArchiveProcess_(SpreadsheetApp.getActiveSpreadsheet(), Date.now(), dryRun, true);
   } finally {
     lock.releaseLock();
   }
@@ -503,6 +590,83 @@ function runSnapshotArchive() {
   return snapshotArchiveWithLock_(false);
 }
 
+function snapshotArchiveVerifyPrefix_(sheet, rows) {
+  const lastRow = sheet.getLastRow();
+  const width = SNAPSHOT_ARCHIVE.COLS;
+  const conflict = 'Snapshot Archive: локальный лист не совпадает с копией внешнего архива';
+  if (lastRow > rows.length || sheet.getLastColumn() > width) throw new Error(conflict);
+  if (!lastRow) return 0;
+  if (sheet.getMaxColumns() < width) throw new Error(conflict);
+  const range = sheet.getRange(1, 1, lastRow, width);
+  if (range.getValues().some(function (row, i) {
+    return row.some(function (cell, j) { return cell !== rows[i][j]; });
+  }) || range.getFormulas().some(function (row) { return row.some(Boolean); })) throw new Error(conflict);
+  return lastRow;
+}
+
+function snapshotArchiveCopyToLocal_(ss, source, committed) {
+  const lastRow = source.getLastRow();
+  snapshotArchiveCheckCommitted_(lastRow, committed);
+  if (source.getLastColumn() !== SNAPSHOT_ARCHIVE.COLS) {
+    throw new Error('Snapshot Archive: неверная ширина внешнего архива');
+  }
+  const rows = source.getRange(1, 1, lastRow, SNAPSHOT_ARCHIVE.COLS).getValues();
+  if (snapshotArchiveHeader_(ss).some(function (cell, i) { return cell !== rows[0][i]; })) {
+    throw new Error('Snapshot Archive: неверная версия или исходная таблица');
+  }
+  // Подпись включает номер строки, а журнал переименований и purge
+  // зависит от порядка блоков. Копируем физические строки без перестройки.
+  snapshotArchiveParse_(rows.slice(1));
+
+  let target = ss.getSheetByName(SNAPSHOT_ARCHIVE.SHEET);
+  let next = target ? snapshotArchiveVerifyPrefix_(target, rows) : 0;
+  target = snapshotArchiveLocalSheet_(ss, target, lastRow);
+  while (next < lastRow) {
+    const start = next;
+    let chars = 0;
+    while (next < lastRow && next - start < SNAPSHOT_ARCHIVE.BATCH_CHUNKS && chars < SNAPSHOT_ARCHIVE.BATCH_CHARS) {
+      chars += String(rows[next++][4]).length;
+    }
+    target.getRange(start + 1, 1, next - start, SNAPSHOT_ARCHIVE.COLS).setValues(rows.slice(start, next));
+    SpreadsheetApp.flush();
+  }
+  if (snapshotArchiveVerifyPrefix_(target, rows) !== lastRow) {
+    throw new Error('Snapshot Archive: локальная копия неполная');
+  }
+  snapshotArchiveHideLocal_(ss, target);
+  SpreadsheetApp.flush();
+  return target;
+}
+
+/** Переносит настроенный внешний архив в служебный лист текущей таблицы. */
+function migrateSnapshotArchiveToSheet() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) throw new Error('Snapshot Archive: занято другим процессом');
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const props = PropertiesService.getScriptProperties();
+    const id = props.getProperty(SNAPSHOT_ARCHIVE.ID_KEY);
+    if (!id) throw new Error('Snapshot Archive: архив не настроен');
+    const committedRow = Number(props.getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY));
+    const source = snapshotArchiveOpen_(ss, id);
+    const migrated = id !== ss.getId();
+    let archive = source;
+    let lastRow;
+    if (migrated) {
+      archive = snapshotArchiveCopyToLocal_(ss, source, committedRow);
+      lastRow = archive.getLastRow();
+      props.setProperty(SNAPSHOT_ARCHIVE.ID_KEY, ss.getId());
+    } else {
+      lastRow = snapshotArchiveRead_(archive, committedRow).lastRow;
+    }
+    const result = { migrated, archiveRows: lastRow - 1, committedRow, archiveUrl: snapshotArchiveUrl_(archive) };
+    Logger.log('Snapshot Archive migration ' + JSON.stringify(result));
+    return result;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
 /** Возвращает архивные снимки в основной лист и выключает перенос. */
 function restoreSnapshotArchive() {
   const lock = LockService.getScriptLock();
@@ -514,7 +678,7 @@ function restoreSnapshotArchive() {
 
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const sheet = snapshotArchivePreflight_(ss);
-    const archive = snapshotArchiveOpen_(ss, false);
+    const archive = snapshotArchiveOpen_(ss);
     const state = snapshotArchiveRead_(archive);
     const hot = snapshotArchiveHotRows_(ss);
     const rows = snapshotArchiveMerge_(hot, state, {});
@@ -532,11 +696,13 @@ function restoreSnapshotArchive() {
       return snapshotArchiveKey_(row) !== snapshotArchiveKey_(rows[i]);
     })) throw new Error('Snapshot Archive: восстановленный лист не прошёл сверку');
 
-    // Пока ID задан, полная история доступна из объединения обеих таблиц.
+    // Пока ID задан, полная история доступна из объединения двух листов.
+    const local = props.getProperty(SNAPSHOT_ARCHIVE.ID_KEY) === ss.getId();
+    if (local) props.setProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY, String(state.lastRow));
     props.deleteProperty(SNAPSHOT_ARCHIVE.ID_KEY);
     props.deleteProperty(SNAPSHOT_ARCHIVE.MAX_TS_KEY);
-    props.deleteProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY);
-    const result = { restoredRows: rows.length - hot.length, hotRows: rows.length, archiveUrl: archive.getParent().getUrl() };
+    if (!local) props.deleteProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY);
+    const result = { restoredRows: rows.length - hot.length, hotRows: rows.length, archiveUrl: snapshotArchiveUrl_(archive) };
     Logger.log('Snapshot Archive restore ' + JSON.stringify(result));
     return result;
   } finally {
