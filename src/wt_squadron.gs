@@ -1,6 +1,6 @@
 // Полковые бои: сбор, рейтинги, витрина и отчёты.
 // Устройство — docs/knowledge.md §13; модуль работает без разбора реплеев.
-const SQUADRON_VERSION = '4.13.3';
+const SQUADRON_VERSION = '4.13.4';
 
 // Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
 // по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
@@ -1470,37 +1470,50 @@ function sqbFillFromSnapshots_(ss, out, key) {
 // Снимки Snapshots, сгруппированные по времени: { ts: {ник: рейтинг} }.
 // Читается один раз на выполнение — лист большой.
 var SQB_SNAPS_ = null;
-function sqbSnapsByTs_(ss) {
-  if (SQB_SNAPS_) return SQB_SNAPS_;
-  const out = {};
-  const sh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const lr = sh ? sh.getLastRow() : 0;
-  if (lr > 1) {
-    sh.getRange(2, 1, lr - 1, SC_COLS).getValues().forEach(function (r) {
-      const d = parseSnapTs_(r[SC.TS]);
-      if (!d || !r[SC.NICK]) return;
-      const t = d.getTime();
-      (out[t] || (out[t] = {}))[r[SC.NICK]] = parseInt(r[SC.RATING]) || 0;
-    });
+function sqbSnapsByTs_(ss, history) {
+  if (!SQB_SNAPS_) SQB_SNAPS_ = {};
+  const key = history ? 'history' : 'hot';
+  if (SQB_SNAPS_[key]) return SQB_SNAPS_[key];
+  let rows;
+  if (history) rows = snapshotHistoryRows_(ss);
+  else {
+    const sh = ss.getSheetByName(SHEETS.SNAPSHOTS);
+    const lr = sh ? sh.getLastRow() : 0;
+    rows = lr > 1 ? sh.getRange(2, 1, lr - 1, SC_COLS).getValues() : [];
   }
-  SQB_SNAPS_ = out;
+  const out = {};
+  rows.forEach(function (r) {
+    const d = parseSnapTs_(r[SC.TS]);
+    if (!d || !r[SC.NICK]) return;
+    const t = d.getTime();
+    (out[t] || (out[t] = {}))[r[SC.NICK]] = parseInt(r[SC.RATING]) || 0;
+  });
+  SQB_SNAPS_[key] = out;
   return out;
 }
 
 // Рейтинг игрока из последнего снимка, где он ещё был в полку.
 function sqbLastKnownRating_(ss, nick) {
-  const byTs = sqbSnapsByTs_(ss);
-  let bestTs = null;
-  Object.keys(byTs).forEach(function (t) {
-    if (byTs[t][nick] === undefined) return;
-    const ts = Number(t);
-    if (bestTs === null || ts > bestTs) bestTs = ts;
-  });
-  return bestTs === null ? null : byTs[bestTs][nick];
+  const find = function (byTs) {
+    let latest = null;
+    Object.keys(byTs).forEach(function (t) {
+      const ts = Number(t), rating = byTs[t][nick];
+      if (rating !== undefined && (!latest || ts > latest.ts)) latest = { ts, rating };
+    });
+    return latest;
+  };
+  let best = find(sqbSnapsByTs_(ss));
+  if (snapshotArchiveMayContain_(best ? best.ts : undefined)) best = find(sqbSnapsByTs_(ss, true));
+  return best ? best.rating : null;
 }
 
 function sqbSnapRatings_(ss, ms, dir) {
-  const byTs = sqbSnapsByTs_(ss);
+  const hot = sqbNearestSnapshot_(sqbSnapsByTs_(ss), ms, dir);
+  const fromMs = dir === 'before' ? (hot ? hot.ts.getTime() : undefined) : ms;
+  return snapshotArchiveMayContain_(fromMs) ? sqbNearestSnapshot_(sqbSnapsByTs_(ss, true), ms, dir) : hot;
+}
+
+function sqbNearestSnapshot_(byTs, ms, dir) {
   let best = null;
   Object.keys(byTs).forEach(function (t) {
     const ts = Number(t);
@@ -2644,9 +2657,7 @@ function diagSqbPhantoms() {
   const data = sh.getRange(2, 1, sh.getLastRow() - 1, w).getValues();
 
   const seen = {};
-  const snap = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  if (snap && snap.getLastRow() > 1) snap.getRange(2, SC.NICK + 1, snap.getLastRow() - 1, 1).getValues()
-    .forEach(function (r) { if (r[0]) seen[String(r[0])] = true; });
+  snapshotHistoryRows_(ss).forEach(function (r) { if (r[SC.NICK]) seen[String(r[SC.NICK])] = true; });
   const al = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   if (al && al.getLastRow() > 1) al.getRange(2, AL.NICK + 1, al.getLastRow() - 1, 1).getValues()
     .forEach(function (r) { if (r[0]) seen[String(r[0])] = true; });
@@ -2734,8 +2745,7 @@ function diagSqbPhantoms() {
 /** Замер модели рейтинга по Snapshots: сезонный сброс, выгорание, формула полка. */
 function diagRatingModel() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const rows = sh.getRange(2, 1, sh.getLastRow() - 1, SC_COLS).getValues();
+  const rows = snapshotHistoryRows_(ss);
 
   // ── раскладываем снимки по времени ──
   const byTs = {}, nicks = {};
@@ -2747,6 +2757,7 @@ function diagRatingModel() {
     nicks[r[SC.NICK]] = true;
   });
   const times = Object.keys(byTs).map(Number).sort(function (a, b) { return a - b; });
+  if (!times.length) { Logger.log('снимков нет'); return; }
   const iso = function (t) { return new Date(t).toISOString().substring(0, 16).replace('T', ' '); };
   Logger.log('снимков: ' + times.length + ', с ' + iso(times[0]) + ' по ' + iso(times[times.length - 1]));
 

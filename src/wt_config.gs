@@ -1,8 +1,10 @@
 // Версия и настройки кода; переопределения — в ⚙️ Config, секреты — в wt_secrets.gs.
 // Растёт при изменении ядра — вместе с git-тегом и записью в CHANGELOG.md.
-const VERSION = '4.2.14';
+const VERSION = '4.2.15';
 
 const CONFIG = {
+  // Текущий цикл и 15 завершённых остаются в рабочем листе; полная история — в архиве.
+  SNAPSHOT_ARCHIVE_HOT_AGE: 15,
   SQB_IDLE_TICK_MAX_MS: 60000,
   SQB_WORK_TICK_MAX_MS: 240000,
   SQB_TRIGGER_DAY_MAX_MIN: 70,

@@ -174,10 +174,8 @@ function auditPlayersDeep() {
   const TARGET_NICKS = MANUAL_NICKS;   // например, из списка конфликтов Points Review
   if (!TARGET_NICKS.length) { Logger.log('MANUAL_NICKS пуст — впиши ники в начале wt_manual.gs.'); return; }
   const ss     = SpreadsheetApp.getActiveSpreadsheet();
-  const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const alSh   = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
-  const snapLR = snapSh.getLastRow();
-  const allSnaps = snapLR > 1 ? snapSh.getRange(2, 1, snapLR-1, 7).getValues() : [];
+  const allSnaps = snapshotHistoryRows_(ss);
   const alLR = alSh.getLastRow();
   const alData = alLR > 1 ? alSh.getRange(2, 1, alLR-1, AL_COLS).getValues() : [];
   const alByNick = {};
@@ -293,10 +291,7 @@ function floorCeilAudit() {
   const NICK = MANUAL_NICK;
   if (!NICK) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const lr = sh.getLastRow();
-  const snaps = sh.getRange(2,1,lr-1,7).getValues().filter(r => r[SC.NICK]===NICK)
-    .sort((a,b)=>tsToStr_(a[SC.TS]).localeCompare(tsToStr_(b[SC.TS])));
+  const snaps = snapshotHistoryRows_(ss, { nick: NICK });
   // Группируем по циклу, ИГНОРИРУЯ первый час после границы (стейл-зона)
   const byCycle = {};
   snaps.forEach(r => {
@@ -343,12 +338,10 @@ function floorCeilAudit() {
  */
 function validateReviewPlan() {
   const ss      = SpreadsheetApp.getActiveSpreadsheet();
-  const snapSh  = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const alogSh  = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
-  const snapLR  = snapSh.getLastRow();
   const alogLR  = alogSh.getLastRow();
-  if (snapLR <= 1 || alogLR <= 1) { Logger.log('нет данных'); return; }
-  const allSnaps = snapSh.getRange(2, 1, snapLR - 1, 7).getValues();
+  const allSnaps = snapshotHistoryRows_(ss);
+  if (!allSnaps.length || alogLR <= 1) { Logger.log('нет данных'); return; }
   const alogData = alogSh.getRange(2, 1, alogLR - 1, AL_COLS).getValues();
   const roster   = {};
   getLatestNicks_(ss).forEach(function (n) { roster[n] = true; });
@@ -431,9 +424,7 @@ function probePassedBy() {
   const nick = MANUAL_NICK;
   if (!nick) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const snaps = ss.getSheetByName(SHEETS.SNAPSHOTS).getDataRange().getValues().slice(1)
-    .filter(function (r) { return r[SC.NICK] === nick; })
-    .sort(function (a, b) { return tsToStr_(a[SC.TS]).localeCompare(tsToStr_(b[SC.TS])); });
+  const snaps = snapshotHistoryRows_(ss, { nick });
   const pts = snaps.map(function (r) {
     return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0,
              ts: tsToStr_(r[SC.TS]) };
@@ -474,6 +465,10 @@ function probePassedBy() {
  */
 function validateBoundarySnapshotTiming() {
   const CONFIRM_QUARANTINE = false; // ← flip to true after reviewing the log, then re-run
+  manualSnapshotRepair_(CONFIRM_QUARANTINE, () => checkBoundarySnapshotTiming_(CONFIRM_QUARANTINE));
+}
+
+function checkBoundarySnapshotTiming_(confirmQuarantine) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const repSh = ss.getSheetByName(SHEETS.REPORT);
   const repLR = repSh.getLastRow();
@@ -492,8 +487,8 @@ function validateBoundarySnapshotTiming() {
   }
   Logger.log('Топ-5 по K.эфф: ' + ranked.map(p => p.nick + '(' + p.keff + '%)').join(', '));
   const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const snapLR = snapSh.getLastRow();
-  const allSnaps = snapLR > 1 ? snapSh.getRange(2, 1, snapLR - 1, 7).getValues() : [];
+  const hot = snapshotArchiveHotRows_(ss);
+  const allSnaps = snapshotHistoryRows_(ss, { nicks: ranked.map(p => p.nick) }, hot);
   const toQuarantine = [];
   ranked.forEach(p => {
     Logger.log('\n──────────────────────────────────────');
@@ -537,9 +532,13 @@ function validateBoundarySnapshotTiming() {
     return;
   }
   Logger.log('\n🔴 Подозрительных 01:00-строк: ' + toQuarantine.length);
-  if (!CONFIRM_QUARANTINE) {
+  if (!confirmQuarantine) {
     Logger.log('ℹ️ Это был dry-run (CONFIRM_QUARANTINE=false) — ничего не перемещено.');
     Logger.log('   Поставь CONFIRM_QUARANTINE=true и запусти снова, чтобы перенести их в карантин.');
+    return;
+  }
+  if (toQuarantine.some(r => snapshotArchiveMayContain_(snapshotArchiveTsMs_(r[SC.TS])))) {
+    Logger.log('Сначала восстанови архив в Snapshots, затем повтори карантин этих снимков.');
     return;
   }
   let qSh = ss.getSheetByName('🗄 Snapshot Quarantine');
@@ -553,13 +552,14 @@ function validateBoundarySnapshotTiming() {
   qSh.getRange(qSh.getLastRow()+1, 1, toQuarantine.length, 7).setValues(toQuarantine);
   qSh.getRange(qSh.getLastRow()-toQuarantine.length+1, 8, toQuarantine.length, 1)
     .setValue(now);
-  // Remove the quarantined rows from live Snapshots (merge+sort+rewrite the
-  // remainder, same safe pattern as recoverFromSnapshotsBackup — never a
-  // blind append/delete that could disturb chronological order).
+  SpreadsheetApp.flush();
+  // Холодные строки участвуют только в диагностике: переписываем рабочий лист.
   const quarantinedSet = new Set(toQuarantine.map(r => tsToStr_(r[SC.TS]) + '|' + r[SC.NICK]));
-  const remaining = allSnaps.filter(r => !quarantinedSet.has(tsToStr_(r[SC.TS]) + '|' + r[SC.NICK]));
-  snapSh.getRange(2, 1, snapLR-1, 7).clearContent();
-  if (remaining.length > 0) snapSh.getRange(2, 1, remaining.length, 7).setValues(remaining);
+  const remaining = hot.filter(r => !quarantinedSet.has(tsToStr_(r[SC.TS]) + '|' + r[SC.NICK]));
+  if (remaining.length) snapSh.getRange(2, 1, remaining.length, SC_COLS).setValues(remaining);
+  if (remaining.length < hot.length) {
+    snapSh.getRange(remaining.length + 2, 1, hot.length - remaining.length, SC_COLS).clearContent();
+  }
   Logger.log('✅ Перенесено в карантин: ' + toQuarantine.length + ' строк. Живой Snapshots очищен от них.');
 }
 /**
@@ -674,11 +674,8 @@ function debugPlayerSnapshots() {
   const NICK = MANUAL_NICK;
   if (!NICK) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   const ss     = SpreadsheetApp.getActiveSpreadsheet();
-  const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const alSh   = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
-  const lr     = snapSh.getLastRow();
-  const all = snapSh.getRange(2, 1, lr-1, 7).getValues()
-    .filter(r => r[SC.NICK] === NICK);
+  const all = snapshotHistoryRows_(ss, { nick: NICK });
   Logger.log('=== Snapshots для ' + NICK + ' ===');
   Logger.log('Строк всего: ' + all.length);
   if (all.length === 0) {
@@ -715,14 +712,11 @@ function debugSpecificPlayers() {
   const TARGET_PLAYERS = MANUAL_NICKS;
   if (!TARGET_PLAYERS.length) { Logger.log('MANUAL_NICKS пуст — впиши ники в начале wt_manual.gs.'); return; }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const snapLR = snapSh.getLastRow();
-  if (snapLR <= 1) {
+  const allSnaps = snapshotHistoryRows_(ss, { nicks: TARGET_PLAYERS });
+  if (!allSnaps.length) {
     Logger.log('Нет данных в Snapshots');
     return;
   }
-  // Считываем все данные из Snapshots
-  const allSnaps = snapSh.getRange(2, 1, snapLR - 1, 7).getValues();
   TARGET_PLAYERS.forEach(nick => {
     Logger.log('==================================================');
     Logger.log('🔍 АНАЛИЗ ИГРОКА: ' + nick);
@@ -799,10 +793,8 @@ function debugLastSeenSignals() {
   const alSh = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const alLR = alSh.getLastRow();
   const alData = alLR > 1 ? alSh.getRange(2, 1, alLR-1, AL_COLS).getValues() : [];
-  const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const snapLR = snapSh.getLastRow();
-  const allSnaps = snapLR > 1 ? snapSh.getRange(2, 1, snapLR-1, 7).getValues() : [];
   const nicksToCheck = TARGET_NICKS.length ? TARGET_NICKS : alData.slice(0, 5).map(r => r[AL.NICK]);
+  const allSnaps = snapshotHistoryRows_(ss, { nicks: nicksToCheck });
   nicksToCheck.forEach(nick => {
     const row = alData.find(r => r[AL.NICK] === nick);
     Logger.log('\n──────────────────────────────────────');
@@ -967,21 +959,27 @@ function insertManualSnapshotRows() {
     Logger.log('MANUAL_ROWS пуст — впиши проверенные значения (cycle/total/ts) в тело функции и запусти снова.');
     return;
   }
+  manualSnapshotRepair_(CONFIRM_MERGE, () => insertManualSnapshotRows_(
+    MANUAL_ROWS, NICK, ROLE, JOIN, ALLOW_SUPPLEMENT, CONFIRM_MERGE));
+}
+
+function insertManualSnapshotRows_(manualRows, nick, role, join, allowSupplement, confirmMerge) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const liveSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const liveLR = liveSh.getLastRow();
-  const liveData = liveLR > 1 ? liveSh.getRange(2, 1, liveLR-1, 7).getValues() : [];
+  const liveData = liveLR > 1 ? liveSh.getRange(2, 1, liveLR - 1, SC_COLS).getValues() : [];
+  const history = snapshotHistoryRows_(ss, { nick }, liveData);
   // Guard: refuse to insert into a cycle that already has real data for this
   // nick — UNLESS ALLOW_SUPPLEMENT is explicitly enabled (supplement mode).
   const existingByCycle = {};
-  liveData.filter(r => r[SC.NICK] === NICK).forEach(r => {
+  history.forEach(r => {
     const c = parseInt(r[SC.CYCLE]);
     const t = parseInt(r[SC.TOTAL]) || 0;
     if (existingByCycle[c] === undefined || t > existingByCycle[c]) existingByCycle[c] = t;
   });
-  const conflicts = MANUAL_ROWS.filter(m => existingByCycle[m.cycle] !== undefined);
-  if (conflicts.length && !ALLOW_SUPPLEMENT) {
-    Logger.log('❌ Отказ: эти циклы уже содержат реальные данные для ' + NICK + ': ' +
+  const conflicts = manualRows.filter(m => existingByCycle[m.cycle] !== undefined);
+  if (conflicts.length && !allowSupplement) {
+    Logger.log('❌ Отказ: эти циклы уже содержат реальные данные для ' + nick + ': ' +
                conflicts.map(c => c.cycle).join(',') + '.');
     Logger.log('   Если это НАМЕРЕННОЕ дополнение (поднять max цикла), поставь ALLOW_SUPPLEMENT=true.');
     return;
@@ -989,8 +987,8 @@ function insertManualSnapshotRows() {
   // In supplement mode, sanity-check we're RAISING the max, not lowering it —
   // a synthetic value below the existing max would be silently ignored by
   // byCycle's max() and is almost certainly a mistake.
-  if (ALLOW_SUPPLEMENT) {
-    const lowering = MANUAL_ROWS.filter(m =>
+  if (allowSupplement) {
+    const lowering = manualRows.filter(m =>
       existingByCycle[m.cycle] !== undefined && m.total <= existingByCycle[m.cycle]);
     if (lowering.length) {
       Logger.log('❌ Отказ: для этих циклов synthetic total НЕ выше существующего max — ' +
@@ -1000,28 +998,41 @@ function insertManualSnapshotRows() {
       return;
     }
   }
-  const newRows = MANUAL_ROWS.map(m => [m.ts, m.cycle, NICK, m.total, ROLE, JOIN, 0]);
-  Logger.log('Будет вставлено ' + newRows.length + ' синтетических строк для ' + NICK +
-             (ALLOW_SUPPLEMENT ? ' (режим ДОПОЛНЕНИЯ — поднимаем max существующих циклов):' : ':'));
+  const newRows = manualRows.map(m => [m.ts, m.cycle, nick, m.total, role, join, 0]);
+  Logger.log('Будет вставлено ' + newRows.length + ' синтетических строк для ' + nick +
+             (allowSupplement ? ' (режим ДОПОЛНЕНИЯ — поднимаем max существующих циклов):' : ':'));
   newRows.forEach(r => Logger.log('   cycle=' + r[1] + ' total=' + r[3] + ' ts=' + r[0] +
     (existingByCycle[r[1]] !== undefined ? '  (было max=' + existingByCycle[r[1]] + ')' : '')));
-  if (!CONFIRM_MERGE) {
+  if (!confirmMerge) {
     Logger.log('\nℹ️ Это был dry-run (CONFIRM_MERGE=false) — ничего не изменено.');
     Logger.log('   Проверь список выше, затем поставь CONFIRM_MERGE=true' +
                (conflicts.length ? ' и ALLOW_SUPPLEMENT=true' : '') + ', и запусти снова.');
     return;
   }
-  // Merge, sort chronologically, rewrite the FULL range — same invariant as
-  // recoverFromSnapshotsBackup: Snapshots stays properly ordered, always.
+  // Архив участвует в проверке, а дополнение пишем только в рабочий лист.
   const merged = liveData.concat(newRows);
   merged.sort((a, b) => {
     const ta = tsToStr_(a[SC.TS]), tb = tsToStr_(b[SC.TS]);
     return ta < tb ? -1 : (ta > tb ? 1 : 0);
   });
-  liveSh.getRange(2, 1, merged.length, 7).setValues(merged);
+  ensureSnapshotRows_(liveSh, merged.length + 1);
+  liveSh.getRange(2, 1, merged.length, SC_COLS).setValues(merged);
   Logger.log('✅ Вставлено ' + newRows.length + ' строк, весь диапазон (' + merged.length +
              ' строк) пересортирован по timestamp.');
   Logger.log('   Следующий шаг: запусти "📊 Пересчёт очков" (runPointsRecalculation).');
+}
+
+function manualSnapshotRepair_(apply, repair) {
+  if (!apply) return repair();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    Logger.log('Трекер занят. Повтори ручной ремонт снимков.');
+    return;
+  }
+  try { return repair(); }
+  finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
 }
 /**
  * Immediate manual backfill for players confirmed in the latest Snapshot
@@ -1080,12 +1091,10 @@ function backfillMissingActivityLogRows() {
 function recomputeAnchorsFromSnapshots(dryRun) {
   if (dryRun === undefined) dryRun = true;
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const alSh = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
-  const snapLR = snapSh.getLastRow(), alLR = alSh.getLastRow();
-  if (snapLR < 2 || alLR < 2) { Logger.log('нет данных'); return; }
-  // Только TS..TOTAL — на 33k строк это экономит ~43% ячеек
-  const snaps = snapSh.getRange(2, 1, snapLR - 1, SC_CORE_COLS).getValues();
+  const alLR = alSh.getLastRow();
+  const snaps = snapshotHistoryRows_(ss);
+  if (!snaps.length || alLR < 2) { Logger.log('нет данных'); return; }
   const earliest = {};   // nick -> {cycle, ts, total}
   snaps.forEach(function (r) {
     const nick = r[SC.NICK];
@@ -1746,8 +1755,7 @@ function repairMissedDeparturesApply() { repairMissedDepartures_(true); }
 // «последний снимок» перестаёт значить «последний раз в полку».
 function repairMissedDepartures_(apply) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const snap = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const rows = snap.getRange(2, 1, snap.getLastRow() - 1, SC_COLS).getValues();
+  const rows = snapshotHistoryRows_(ss);
   const roster = {};
   getLatestNicks_(ss).forEach(function (n) { roster[n] = true; });
 
@@ -1758,7 +1766,7 @@ function repairMissedDepartures_(apply) {
     times.push(k);
     if (!last[r[SC.NICK]] || k > tsToStr_(last[r[SC.NICK]][SC.TS])) last[r[SC.NICK]] = r;
   });
-  const uniq = times.filter(function (v, i, a) { return a.indexOf(v) === i; }).sort();
+  const uniq = [...new Set(times)].sort();
 
   const alumSh = ss.getSheetByName(SHEETS.ALUMNI);
   const alum = alumSh.getLastRow() > 1

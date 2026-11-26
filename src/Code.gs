@@ -517,8 +517,7 @@ function setupTriggers_() {
 
   if (typeof maintenanceInstallIfEnabled_ === 'function') maintenanceInstallIfEnabled_();
 
-  // Переключатели вида в Report (M2:P2) — установочный onEdit, см.
-  // onEditInstallable.
+  // Переключатели Report и доступ Player Detail к архиву снимков.
   ScriptApp.newTrigger('onEditInstallable')
     .forSpreadsheet(SpreadsheetApp.getActiveSpreadsheet()).onEdit().create();
 
@@ -894,15 +893,26 @@ function snapshotUnchanged_(ss, members) {
  * to stay within GAS's 6-minute execution limit.
  */
 function takeBaselineSnapshot() {
-  const members = fetchClanPage_();
-  if (!validateMembers_(members)) {
-    SpreadsheetApp.getUi().alert('❌ Не удалось получить данные. Попробуйте ещё раз.');
+  const ui = SpreadsheetApp.getUi();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    ui.alert('Трекер занят. Повторите создание снимка.');
     return;
   }
   const now = new Date();
-  const ss  = SpreadsheetApp.getActiveSpreadsheet();
-  writeToSnapshots_(ss, members, now);
-  SpreadsheetApp.getUi().alert(
+  let members, valid;
+  try {
+    members = fetchClanPage_();
+    valid = validateMembers_(members);
+    if (valid) writeToSnapshots_(SpreadsheetApp.getActiveSpreadsheet(), members, now);
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
+  if (!valid) {
+    ui.alert('❌ Не удалось получить данные. Попробуйте ещё раз.');
+    return;
+  }
+  ui.alert(
     '✅ Baseline snapshot: ' + members.length + ' игроков\n' +
     'Цикл: ' + getCycleNumber(now) + '\n' +
     'Время: ' + now.toISOString().substring(0,16) + ' UTC\n\n' +
@@ -951,8 +961,14 @@ function writeToSnapshots_(ss, members, now, cycleOverride) {
     tsStr, cycNum, m.nick, m.totalActivity, m.role, m.joinDate, m.clanRating
   ]);
 
+  ensureSnapshotRows_(sheet, lastRow + rows.length);
   sheet.getRange(lastRow + 1, 1, rows.length, rows[0].length).setValues(rows);
   log_('writeToSnapshots_: +' + rows.length + ' rows, cycle ' + cycNum);
+}
+
+function ensureSnapshotRows_(sheet, needed) {
+  const available = sheet.getMaxRows();
+  if (needed > available) sheet.insertRowsAfter(available, needed - available);
 }
 
 // ╔══════════════════════════════════════╗
@@ -1269,7 +1285,7 @@ function diffRoster_(ss, currentNicks) {
 //   • тотал нового не меньше: между снимками он мог сыграть, а уход обнулил бы;
 //   • пара одна в обе стороны — иначе не угадываем.
 // Не пойманное здесь ловит UID после боя (rememberUid_, Type B).
-function findInClanRenames_(diff, members) {
+function findInClanRenames_(diff, members, ss) {
   if (!diff.departed.length || !diff.arrived.length || !diff.prevTs) return [];
   const prevDay = new Date(diff.prevTs);
   const cutoff = Date.UTC(prevDay.getUTCFullYear(), prevDay.getUTCMonth(), prevDay.getUTCDate()) - 86400000;
@@ -1278,14 +1294,24 @@ function findInClanRenames_(diff, members) {
   members.forEach(m => { byNick[m.nick] = m; });
   const fresh = diff.arrived.filter(n => byNick[n] && !diff.seen.has(n));
 
-  const pairs = [];
-  diff.departed.forEach(r => {
+  const candidates = diff.departed.map(r => {
     const join = joinDateMs_(r[SC.JOIN]);
-    if (join === null || join >= cutoff) return;
+    if (join === null || join >= cutoff) return [];
     const total = Number(r[SC.TOTAL]) || 0;
-    const hits = fresh.filter(n => joinDateMs_(byNick[n].joinDate) === join &&
-                                   (Number(byNick[n].totalActivity) || 0) >= total);
-    if (hits.length === 1) pairs.push({ oldNick: r[SC.NICK], newNick: hits[0] });
+    return fresh.filter(n => joinDateMs_(byNick[n].joinDate) === join &&
+                             (Number(byNick[n].totalActivity) || 0) >= total);
+  });
+  const possible = [...new Set(candidates.flat())];
+  if (!possible.length) return [];
+  const seen = new Set();
+  if (ss && snapshotArchiveConfigured_()) {
+    snapshotArchiveRows_(ss, { nicks: possible, toMs: snapshotArchiveTsMs_(diff.prevTs) })
+      .forEach(r => seen.add(r[SC.NICK]));
+  }
+  const pairs = [];
+  candidates.forEach((hits, i) => {
+    const newNicks = hits.filter(n => !seen.has(n));
+    if (newNicks.length === 1) pairs.push({ oldNick: diff.departed[i][SC.NICK], newNick: newNicks[0] });
   });
   const taken = {};
   pairs.forEach(p => { taken[p.newNick] = (taken[p.newNick] || 0) + 1; });
@@ -1299,16 +1325,20 @@ function findInClanRenames_(diff, members) {
 // игрок не попадает ни в Alumni, ни в 🆕. В 🔀 Rename Candidates — строка
 // `applied` для истории.
 function applyInClanRenames_(ss, diff, members) {
-  const pairs = findInClanRenames_(diff, members);
+  const pairs = findInClanRenames_(diff, members, ss);
   if (!pairs.length) return [];
   const map = getUidMap_();
   pairs.forEach(p => {
     const uid = map[p.oldNick] || '';
-    renameNickEverywhere_(ss, p.oldNick, p.newNick);
-    recordRenameCandidates_(ss, [{
-      oldNick: p.oldNick, newNick: p.newNick, uid: uid, status: 'applied',
-      note: 'Type A (снимок: дата вступления) — применено автоматически',
+    // Если архив недоступен при записи, офицер сможет повторить перенос:
+    // следующий снимок уже не увидит этот переход ростера.
+    const row = recordRenameCandidates_(ss, [{
+      oldNick: p.oldNick, newNick: p.newNick, uid: uid, status: 'pending',
+      note: 'Type A (снимок: дата вступления)',
     }]);
+    if (snapshotArchiveConfigured_()) SpreadsheetApp.flush();
+    renameNickEverywhere_(ss, p.oldNick, p.newNick);
+    ss.getSheetByName('🔀 Rename Candidates').getRange(row, 6).setValue('applied');
     log_('applyInClanRenames_: ' + p.oldNick + ' → ' + p.newNick + (uid ? ' (UID ' + uid + ')' : ''));
   });
   const oldSet = new Set(pairs.map(p => p.oldNick)), newSet = new Set(pairs.map(p => p.newNick));
@@ -1323,7 +1353,6 @@ function detectAlumni_(ss, departedRows, prevTs, now) {
 
   const alumSh = ss.getSheetByName(SHEETS.ALUMNI);
   const alumLR = alumSh.getLastRow();
-  const alumCols = Math.min(AA_COLS, alumSh.getLastColumn());
   // Уход — это пара «ник + последний снимок, где он был». Один ник может
   // уходить много раз, и каждый уход нужен: правило возврата смотрит на
   // последний. Пропускаем только повтор того же самого ухода.
@@ -1334,19 +1363,14 @@ function detectAlumni_(ss, departedRows, prevTs, now) {
       .forEach(r => existingAlum.add(r[AA.NICK] + '|' + tsToStr_(r[AA.LAST_TS])));
   }
 
-  const snapSh   = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const snapLR   = snapSh.getLastRow();
-  const allSnaps = snapSh.getRange(2, 1, snapLR-1, 7).getValues();
+  const departing = departedRows.filter(r => !existingAlum.has(r[SC.NICK] + '|' + tsToStr_(prevTs)));
+  if (!departing.length) return;
+  const snapsByNick = snapshotsByNick_(snapshotHistoryRows_(ss, { nicks: departing.map(r => r[SC.NICK]) }));
 
   const newAlum = [];
-  departedRows.forEach(row => {
+  departing.forEach(row => {
     const nick = row[SC.NICK];
-    if (existingAlum.has(nick + '|' + tsToStr_(prevTs))) return;
-
-    const playerSnaps = allSnaps
-      .filter(r => r[SC.NICK] === nick)
-      .sort((a,b) => a[SC.CYCLE] - b[SC.CYCLE]);
-    const acts     = calcDeltas_(playerSnaps);
+    const acts     = calcDeltas_(snapsByNick[nick]);
     const avgCycle = acts.length > 0
       ? Math.round(acts.reduce((s,v)=>s+v,0) / acts.length) : 0;
 
@@ -1401,6 +1425,16 @@ function calcDeltas_(rows) {
     deltas.push(Math.max(0, Math.min(CONFIG.MAX_PER_CYCLE, d)));
   }
   return deltas;
+}
+
+function snapshotsByNick_(rows) {
+  const byNick = Object.create(null);
+  rows.forEach(r => {
+    const nick = r[SC.NICK];
+    if (!byNick[nick]) byNick[nick] = [];
+    byNick[nick].push(r);
+  });
+  return byNick;
 }
 
 // Calculate K.eff from corrected points history.
@@ -1629,7 +1663,7 @@ function squadronCell_(nick, stats, ratings, currentCycle) {
          (delta === null ? '' : ' (' + (delta > 0 ? '+' : '') + delta + ')');
 }
 
-function rebuildReport_(ss) {
+function rebuildReport_(ss, historyByNick) {
   // Раскладку применяем на каждой пересборке, а не только в setup(): ширины
   // привязаны к НОМЕРУ колонки, и после вставки «Бои» все правые колонки
   // унаследовали чужие ширины — 200 пикселей «Графика» достались пустой
@@ -1685,13 +1719,6 @@ function rebuildReport_(ss) {
   const timestamps = [...new Set(allSnaps.map(r => tsToStr_(r[SC.TS])))].sort();
   const latestTs   = timestamps[timestamps.length - 1];
   const current    = allSnaps.filter(r => tsToStr_(r[SC.TS]) === latestTs);
-
-  const byNick = {};
-  allSnaps.forEach(r => {
-    const n = r[SC.NICK];
-    if (!byNick[n]) byNick[n] = [];
-    byNick[n].push(r);
-  });
 
   // Derive currentCycle from the latest snapshot itself (SC.CYCLE), not from
   // wall-clock time. Using new Date() here would drift if the report is
@@ -1749,8 +1776,10 @@ function rebuildReport_(ss) {
       while (spark.length < 2) spark.unshift(0);
     } else {
       // Fallback path: old calcDeltas_ (pre-recalculation)
-      const snaps = (byNick[nick] || []).sort((a,b) => a[SC.CYCLE]-b[SC.CYCLE]);
-      const acts  = calcDeltas_(snaps);
+      if (!historyByNick) {
+        historyByNick = snapshotsByNick_(snapshotHistoryRows_(ss, { nicks: current.map(r => r[SC.NICK]) }, allSnaps));
+      }
+      const acts  = calcDeltas_(historyByNick[nick]);
       const n     = acts.length;
       cyclesCount = n;
       c0 = n>=1 ? acts[n-1] : null;
@@ -2179,36 +2208,27 @@ function rebuildReport_(ss) {
 
 function onEdit(e) {
   try {
-    if (!e || !e.source) return;
-    const sh = e.source.getActiveSheet();
-    if (sh.getName() !== SHEETS.DETAIL) return;
-
-    const row = e.range.getRow(), col = e.range.getColumn();
-
-    if (row === 2 && col === 2) {
-      // nick dropdown changed
-      const nick = e.value;
-      if (nick) updatePlayerDetail_(nick);
-      return;
-    }
-
-    if (row === 2 && col === 8) {
-      // vacation checkbox (H2) toggled — write to Activity Log, then refresh
-      // the view so the special color / kick-list exclusion note shows immediately.
-      const nick = sh.getRange('B2').getValue();
-      if (!nick) return;
-      const onVacation = (e.value === 'TRUE' || e.value === true);
-      setPlayerVacationFlag_(nick, onVacation);
-      updatePlayerDetail_(nick);
-      return;
-    }
+    if (!e || !e.source || e.range.getSheet().getName() !== SHEETS.DETAIL) return;
+    if (!snapshotArchiveConfigured_()) playerDetailOnEdit_(e);
   } catch (err) {
     log_('onEdit error: ' + err);
   }
 }
 
+function playerDetailOnEdit_(e) {
+  if (e.range.getRow() !== 2) return;
+  const col = e.range.getColumn();
+  if (col === 2 && e.value) updatePlayerDetail_(e.value);
+  if (col === 8) {
+    const nick = e.range.getSheet().getRange('B2').getValue();
+    if (!nick) return;
+    setPlayerVacationFlag_(nick, e.value === 'TRUE' || e.value === true);
+    updatePlayerDetail_(nick);
+  }
+}
+
 /**
- * Установочный onEdit: переключатели вида в Report.
+ * Установочный onEdit для Report, Config, модулей и Player Detail с архивом.
  */
 // Установочный, а не простой: простому onEdit дают 30 секунд и урезанные
 // права, а сортировка и скрытие строк на полутора сотнях игроков — это
@@ -2216,11 +2236,16 @@ function onEdit(e) {
 function onEditInstallable(e) {
   try {
     if (!e || !e.source) return;
+    const sh = e.range.getSheet();
+    if (sh.getName() === SHEETS.DETAIL) {
+      // Простой триггер не может открыть другую таблицу.
+      if (snapshotArchiveConfigured_()) playerDetailOnEdit_(e);
+      return;
+    }
     // Галочки модулей (например, «Закрыть вечер» в витрине полковых)
     // обрабатывают сами модули; установочный обработчик один на таблицу.
     if (wtModules_().some(function (m) { return m.onEdit && m.onEdit(e); })) return;
     if (configOnEdit_(e)) return;
-    const sh = e.source.getActiveSheet();
     if (sh.getName() !== SHEETS.REPORT) return;
     if (e.range.getRow() !== REPORT_VIEW_ROW) return;
 
@@ -2270,13 +2295,11 @@ function updateDetailDropdown_(ss, nicks) {
 
 function updatePlayerDetail_(nick) {
   const ss      = SpreadsheetApp.getActiveSpreadsheet();
-  const snapSh  = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const alogSh  = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const detSh   = ss.getSheetByName(SHEETS.DETAIL);
 
-  const snapLR = snapSh.getLastRow();
-  if (snapLR <= 1) return;
-  const allSnaps = snapSh.getRange(2, 1, snapLR-1, 7).getValues();
+  const playerSnapsByTs = snapshotHistoryRows_(ss, { nick });
+  if (!playerSnapsByTs.length && ss.getSheetByName(SHEETS.SNAPSHOTS).getLastRow() <= 1) return;
   const alogLR   = alogSh.getLastRow();
   const alRow    = alogLR>1
     ? alogSh.getRange(2,1,alogLR-1,AL_COLS).getValues().find(r => r[AL.NICK]===nick)
@@ -2286,21 +2309,11 @@ function updatePlayerDetail_(nick) {
   if (lastRow > 4) detSh.getRange(5,1,lastRow-4,7).clearContent().clearFormat();
   detSh.getCharts().forEach(c => detSh.removeChart(c));
 
-  // Sorted by timestamp, not by cycle: with ties inside the highest cycle,
-  // a cycle sort picks its EARLIEST snapshot and shows the cycle's starting
-  // total ("Total: 677" instead of 799, while Report showed 799).
-  const playerSnapsByTs = allSnaps.filter(r=>r[SC.NICK]===nick)
-    .sort((a,b) => tsToStr_(a[SC.TS]).localeCompare(tsToStr_(b[SC.TS])));
   const latestSnap = playerSnapsByTs[playerSnapsByTs.length - 1];
   const role       = latestSnap ? latestSnap[SC.ROLE] : '';
 
-  // Replay-API-derived data (specialization, per-cycle battle counts) is read
-  // DIRECTLY from Activity Log — no network call, no cache dependency at all.
-  // This is precisely why it's safe here: Player Detail is invoked via
-  // onEdit (a Simple Trigger), which Google hard-blocks from UrlFetchApp
-  // regardless of cookie validity. The data was computed and WRITTEN by
-  // runDailyReplayAnalysis_ (a genuine installable time trigger with full
-  // permissions, ~1x/day) — Player Detail just reads what's already there.
+  // Replay-данные уже записал суточный триггер: простой onEdit может
+  // читать Activity Log даже без доступа к Replay API.
   // Окно + накопитель по максимуму, общим помощником (см. replayBattlesMerged_).
   // Detail раньше читал только окно — отсюда были прочерки на всех циклах,
   // кроме последних двух, хотя данные за них лежали в накопителе.
@@ -2351,17 +2364,13 @@ function updatePlayerDetail_(nick) {
     .setValues([['Цикл','Период','Миссии (а|р|с)','Очки','% макс','Статус','Бои']])
     .setFontWeight('bold').setBackground('#34a853').setFontColor('#ffffff');
 
-  const playerSnaps = allSnaps
-    .filter(r => r[SC.NICK]===nick)
-    .sort((a,b) => a[SC.CYCLE]-b[SC.CYCLE]);
-
-  if (playerSnaps.length < 2) {
+  if (playerSnapsByTs.length < 2) {
     detSh.getRange('A5').setValue('Недостаточно данных (нужно ≥ 2 снимка с разными циклами)');
     return;
   }
 
   const byCycle = {};
-  playerSnaps.forEach(r => {
+  playerSnapsByTs.forEach(r => {
     const c = parseInt(r[SC.CYCLE]);
     const t = parseInt(r[SC.TOTAL])||0;
     if (byCycle[c]===undefined || t>byCycle[c]) byCycle[c]=t;
@@ -2683,10 +2692,12 @@ function recordRenameCandidates_(ss, candidates) {
     c.note || 'Type A (same-snapshot UID match)',
     c.status || 'pending'
   ]);
-  sh.getRange(sh.getLastRow()+1, 1, rows.length, 6).setValues(rows);
+  const startRow = sh.getLastRow() + 1;
+  sh.getRange(startRow, 1, rows.length, 6).setValues(rows);
   const pending = rows.filter(r => r[5] === 'pending').length;
   if (pending) log_('recordRenameCandidates_: ' + pending +
                     ' candidate(s) — review in "🔀 Rename Candidates" sheet');
+  return startRow;
 }
 
 /**
@@ -2703,10 +2714,8 @@ function applyRenameCandidates() {
     return;
   }
 
-  const lr   = sh.getLastRow();
-  const data = sh.getRange(2, 1, lr-1, 6).getValues();
-  const pending = data
-    .map((r,i) => ({ row:i, oldNick:r[0], newNick:r[1], uid:r[2], status:r[5] }))
+  const pending = sh.getRange(2, 1, sh.getLastRow() - 1, 6).getValues()
+    .map((r,i) => ({ row:i + 2, oldNick:r[0], newNick:r[1], uid:r[2], status:r[5] }))
     .filter(c => c.status === 'pending');
 
   if (!pending.length) {
@@ -2718,34 +2727,52 @@ function applyRenameCandidates() {
   const confirm = ui.alert(
     '🔀 Подтвердить переименования',
     `Будет применено ${pending.length} переименований:\n\n${list}\n\n` +
-    '⚠️ Это перепишет ник во ВСЕХ листах (Snapshots, Activity Log, Alumni).\n' +
+    '⚠️ Это перепишет ник в Snapshots, архиве снимков, Activity Log и Alumni.\n' +
     'Действие необратимо. Продолжить?',
     ui.ButtonSet.YES_NO
   );
   if (confirm !== ui.Button.YES) return;
 
-  // Read type from note field (col index 4 in data, r[4])
-  const pendingWithType = data
-    .map((r,i) => ({ row:i, oldNick:r[0], newNick:r[1], uid:r[2], note:r[4], status:r[5] }))
-    .filter(c => c.status === 'pending');
+  // Подтверждение приостанавливает скрипт, поэтому берём замок после него.
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    ui.alert('Трекер занят. Повторите применение переименований.');
+    return;
+  }
+  let applied = 0;
+  try {
+    const count = sh.getLastRow() - 1;
+    const current = count > 0 ? sh.getRange(2, 1, count, 6).getValues() : [];
+    const active = new Set(getLatestNicks_(ss));
+    pending.forEach(c => {
+      const r = current[c.row - 2];
+      if (!r || r[5] !== 'pending' || r[0] !== c.oldNick || r[1] !== c.newNick || r[2] !== c.uid) return;
+      if (active.has(c.oldNick)) {
+        log_('applyRenameCandidates: ' + c.oldNick + ' есть в последнем ростере, кандидат оставлен на проверку');
+        return;
+      }
+      if (String(r[4]).includes('Type B')) {
+        renameNickEverywhereTypeB_(ss, c.oldNick, c.newNick);
+      } else {
+        const al = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
+        const rows = al.getLastRow() - 1;
+        const nicks = rows > 0 ? al.getRange(2, AL.NICK + 1, rows, 1).getValues().flat() : [];
+        if (nicks.includes(c.oldNick) && nicks.includes(c.newNick)) {
+          log_('applyRenameCandidates: ' + c.oldNick + ' → ' + c.newNick +
+               ' оставлен на проверку. В Activity Log есть обе строки, их нужно сверить вручную.');
+          return;
+        }
+        renameNickEverywhere_(ss, c.oldNick, c.newNick);
+      }
+      sh.getRange(c.row, 6).setValue('applied');
+      applied++;
+    });
+    if (applied) rebuildReport_(ss);
+  } finally {
+    try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
+  }
 
-  pendingWithType.forEach(c => {
-    const isTypeB = String(c.note).includes('Type B');
-    if (isTypeB) {
-      // Type B: merge Activity Log entries first, then rename Snapshots+Alumni only.
-      // Activity Log has TWO rows after arrival (old status=left + new status=active).
-      // mergeActivityLogTypeB_ consolidates them so движок очков видит
-      // корректную дату вступления и полную историю циклов после rebuildReport_.
-      mergeActivityLogTypeB_(ss, c.oldNick, c.newNick);
-      renameNickEverywhereTypeB_(ss, c.oldNick, c.newNick);
-    } else {
-      renameNickEverywhere_(ss, c.oldNick, c.newNick);
-    }
-    sh.getRange(c.row + 2, 6).setValue('applied');
-  });
-
-  rebuildReport_(ss);
-  ui.alert(`✅ Применено переименований: ${pending.length}.`);
+  ui.alert(`✅ Применено переименований: ${applied}.`);
 }
 
 
@@ -2841,10 +2868,7 @@ function mergeActivityLogTypeB_(ss, oldNick, newNick) {
        ' | history cycles=' + Object.keys(merged).length);
 }
 
-// Type B variant of renameNickEverywhere_: renames Snapshots and Alumni only.
-// Activity Log is intentionally skipped — mergeActivityLogTypeB_ handles it separately
-// (otherwise two AL rows would both be named newNick and the merge logic breaks).
-// Rename Snapshots (Type B: same as Type A) and REMOVE the matching Alumni
+// Type B: merge the two Activity Log rows and REMOVE the matching Alumni
 // row entirely (not rename it).
 // Why remove, not rename (found via auditPlayersDeep on a real case):
 // the intended rule is "remove from Alumni, the player is back", but this function
@@ -2857,6 +2881,8 @@ function mergeActivityLogTypeB_(ss, oldNick, newNick) {
 // Removing the Alumni row outright (they're not alumni anymore — they
 // returned) eliminates the stale left_cycle and the purge trigger with it.
 function renameNickEverywhereTypeB_(ss, oldNick, newNick) {
+  snapshotArchiveRename_(ss, oldNick, newNick);
+  mergeActivityLogTypeB_(ss, oldNick, newNick);
   // Snapshots: rename, same as Type A — this IS this player's own history.
   const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const snapLR = snapSh.getLastRow();
@@ -2896,6 +2922,7 @@ function renameNickEverywhereTypeB_(ss, oldNick, newNick) {
 }
 
 function renameNickEverywhere_(ss, oldNick, newNick) {
+  snapshotArchiveRename_(ss, oldNick, newNick);
   const targets = [
     { name: SHEETS.SNAPSHOTS,    col: SC.NICK },
     { name: SHEETS.ACTIVITY_LOG, col: AL.NICK },
@@ -3282,13 +3309,10 @@ function joinDateMs_(v) {
 // Тело пересчёта. Возвращает итог или ничего, если считать не из чего.
 function recalcAllPoints_(quiet, ui) {
   const ss      = SpreadsheetApp.getActiveSpreadsheet();
-  const snapSh  = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const alogSh  = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
 
-  const snapLR = snapSh.getLastRow();
-  if (snapLR <= 1) { return fail_(quiet, ui, '❌ Нет данных в Snapshots.'); }
-
-  const allSnaps = snapSh.getRange(2, 1, snapLR-1, 7).getValues();
+  const allSnaps = snapshotHistoryRows_(ss);
+  if (!allSnaps.length) { return fail_(quiet, ui, '❌ Нет данных в Snapshots.'); }
   const alogLR   = alogSh.getLastRow();
   if (alogLR <= 1) { return fail_(quiet, ui, '❌ Activity Log пуст.'); }
 
@@ -3296,8 +3320,9 @@ function recalcAllPoints_(quiet, ui) {
   // Читается один раз на весь пересчёт: лист маленький, а нужен каждому
   // игроку. См. rejoinCut_.
   const exits = alumniExits_(ss);
-  const nickIdx  = {};
+  const nickIdx = Object.create(null);
   alogData.forEach((r, i) => { nickIdx[r[AL.NICK]] = i; });
+  const snapsByNick = snapshotsByNick_(allSnaps);
 
   // Колонки 14..22 идут подряд, и пересчёт пишет их одним setValues в
   // конце, а не поячеечно: ~10 записей на игрока давали больше 2000
@@ -3314,8 +3339,7 @@ function recalcAllPoints_(quiet, ui) {
   Object.keys(nickIdx).forEach(nick => {
     const idx        = nickIdx[nick];
     const alRow      = alogData[idx];
-    const allPlayerSnaps = allSnaps.filter(r => r[SC.NICK] === nick)
-      .sort((a,b) => tsToStr_(a[SC.TS]).localeCompare(tsToStr_(b[SC.TS])));
+    const allPlayerSnaps = snapsByNick[nick] || [];
 
     // Вернулся после ухода — считаем только новое членство: уход обнуляет
     // total. Старые снимки остаются в листе: режется вход движка.
@@ -3435,7 +3459,7 @@ function recalcAllPoints_(quiet, ui) {
 
   // Write Points Review sheet
   buildPointsReviewSheet_(ss, allReviewItems);
-  rebuildReport_(ss);
+  rebuildReport_(ss, snapsByNick);
 
   return { updatedCount: updatedCount, total: allReviewItems.length, openCount: openCount };
 }

@@ -12,9 +12,8 @@ const MAINT = {
   BOUNDARY_KEEP_BEFORE_MIN: 30,
   BOUNDARY_KEEP_AFTER_MIN: 150,
 
-  // Возраст цикла, до которого хранится расширенный набор.
-  // 12 = окно очков (11) + 1 запас: ровно те циклы, что ещё пересчитываются.
-  RECENT_AGE: 12,
+  // Пограничные строки сохраняются до передачи цикла в архив.
+  get RECENT_AGE() { return CONFIG.SNAPSHOT_ARCHIVE_HOT_AGE; },
 
   // Purge ушедших: ушёл столько циклов назад и более. Уход обнуляет total
   // сразу (проверено 25.09), так что ждать выгорания нечего; 3 — решение
@@ -279,6 +278,9 @@ function snapshotAnchors_(data, nowMs) {
   const mark = function (item, why) { if (item) anchors[item.key] = anchors[item.key] || why; };
   // diffRoster_ читает предпоследний ростер как полный снимок.
   list.slice(-2).forEach(function (item) { mark(item, 'свежий ростер'); });
+  const maxRoster = list.reduce(function (max, item) { return Math.max(max, Object.keys(item.s.rating).length); }, 0);
+  list.filter(function (item) { return Object.keys(item.s.rating).length >= maxRoster * MAINT_SLICE_FULL_SHARE; })
+    .slice(-2).forEach(function (item) { mark(item, 'полный ростер'); });
   const lastBefore = function (ms, fromMs) {
     let best = null;
     list.forEach(function (x) { if (x.s.ms < ms && x.s.ms >= fromMs) best = x; });
@@ -512,18 +514,20 @@ function dryRunMaintenanceV5() {
   Logger.log('Текущий цикл: ' + currentCycle + '. Строк в Snapshots: ' + data.length);
 
   maintPreflight_(ss, data);
-  const anchors = snapshotAnchors_(data, t0);
+  const history = snapshotArchiveMerge_(data, snapshotArchiveState_(ss, {}), {});
+  const hotRows = new Set(data);
+  const anchors = snapshotAnchors_(history, t0);
   const ratingFrom = maintRecentFromMs_(t0);
-  const purgeInfo = buildPurgeList_(ss, currentCycle, data, anchors, ratingFrom);
+  const purgeInfo = buildPurgeList_(ss, currentCycle, history, anchors, ratingFrom);
   const purgeSet = Object.create(null);
   purgeInfo.purge.forEach(function (n) { purgeSet[n] = true; });
 
   // ── Группировка ──
   const groups = {};
   let purgedRows = 0;
-  data.forEach(function (row) {
+  history.forEach(function (row) {
     const nick = row[SC.NICK];
-    if (purgeSet[nick]) { purgedRows++; return; }
+    if (purgeSet[nick]) { if (hotRows.has(row)) purgedRows++; return; }
     const key = nick + '\u0001' + row[SC.CYCLE];
     if (!groups[key]) groups[key] = [];
     groups[key].push(row);
@@ -541,9 +545,13 @@ function dryRunMaintenanceV5() {
     cyclesTotal++;
 
     const res = classifyPlayerCycle_(rows, cycle, currentCycle, anchors, ratingFrom);
-    keptRows += res.keep.length;
-    anchoredRows += res.anchored || 0;
-    ratedRows += res.rated || 0;
+    const hotBefore = rows.filter(function (row) { return hotRows.has(row); }).length;
+    const hotAfter = res.keep.filter(function (row) { return hotRows.has(row); }).length;
+    keptRows += hotAfter;
+    if (hotBefore) {
+      anchoredRows += res.anchored || 0;
+      ratedRows += res.rated || 0;
+    }
     if (res.quarantine) quarantined++;
 
     const age = currentCycle - cycle;
@@ -551,8 +559,8 @@ function dryRunMaintenanceV5() {
                  : (age <= MAINT.RECENT_AGE) ? 'свежие (≤' + MAINT.RECENT_AGE + ')'
                  : 'старые';
     if (!byAge[bucket]) byAge[bucket] = { was: 0, now: 0, cycles: 0 };
-    byAge[bucket].was += rows.length;
-    byAge[bucket].now += res.keep.length;
+    byAge[bucket].was += hotBefore;
+    byAge[bucket].now += hotAfter;
     byAge[bucket].cycles++;
 
     if (res.flags.length) {
@@ -752,22 +760,33 @@ function runMaintenanceV5() {
     const currentCycle = getCycleNumber(new Date());
 
     const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-    const lr = snapSh.getLastRow();
+    let lr = snapSh.getLastRow();
     if (lr <= 1) { log_('runMaintenanceV5: Snapshots пуст'); return false; }
 
-    const data = snapSh.getRange(2, 1, lr - 1, SC_COLS).getValues();
+    let data = snapSh.getRange(2, 1, lr - 1, SC_COLS).getValues();
     maintPreflight_(ss, data);
-    const anchors = snapshotAnchors_(data, t0);
+    if (snapshotArchiveAutoEnabled_()) {
+      // После пересечения порога сохраняем исходные строки до сжатия.
+      const archive = snapshotArchiveProcess_(ss, t0, false, false);
+      if (archive.remainingRows > 0) return false;
+      if (archive.removedRows) {
+        lr = snapSh.getLastRow();
+        data = snapSh.getRange(2, 1, lr - 1, SC_COLS).getValues();
+      }
+    }
+    const history = snapshotArchiveMerge_(data, snapshotArchiveState_(ss, {}), {});
+    const hotRows = new Set(data);
+    const anchors = snapshotAnchors_(history, t0);
     const ratingFrom = maintRecentFromMs_(t0);
-    const purgeInfo = buildPurgeList_(ss, currentCycle, data, anchors, ratingFrom);
+    const purgeInfo = buildPurgeList_(ss, currentCycle, history, anchors, ratingFrom);
     const purgeSet = Object.create(null);
     purgeInfo.purge.forEach(function (n) { purgeSet[n] = true; });
 
     const groups = {};
     const order = [];
     let purgedRows = 0;
-    data.forEach(function (row) {
-      if (purgeSet[row[SC.NICK]]) { purgedRows++; return; }
+    history.forEach(function (row) {
+      if (purgeSet[row[SC.NICK]]) { if (hotRows.has(row)) purgedRows++; return; }
       const key = row[SC.NICK] + '\u0001' + row[SC.CYCLE];
       if (!groups[key]) { groups[key] = []; order.push(key); }
       groups[key].push(row);
@@ -783,11 +802,9 @@ function runMaintenanceV5() {
       const key = order[i];
       const cycle = parseInt(key.split('\u0001')[1]);
       const res = classifyPlayerCycle_(groups[key], cycle, currentCycle, anchors, ratingFrom);
+      res.keep.forEach(function (r) { if (hotRows.has(r)) kept.push(r); });
       if (res.quarantine) {
-        res.keep.forEach(function (r) { kept.push(r); });
         quarantine.push({ key: key, flags: res.flags.join('; '), rows: res.keep.length });
-      } else {
-        res.keep.forEach(function (r) { kept.push(r); });
       }
     }
 
@@ -798,6 +815,7 @@ function runMaintenanceV5() {
     });
 
     if (Date.now() - t0 > MAINT.TIME_BUDGET_MS) return false;
+    snapshotArchivePurge_(ss, purgeInfo.purge, data);
     const removed = kept.length < data.length ? safeRewriteSheet_(snapSh, kept, lr - 1, SC_COLS) : 0;
 
     // ── Activity Log ──
@@ -853,11 +871,8 @@ function runMaintenanceV5() {
  */
 function reportBoundaryDrift() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const lr = snapSh.getLastRow();
-  if (lr <= 1) return;
-
-  const data = snapSh.getRange(2, 1, lr - 1, SC_CORE_COLS).getValues();
+  const data = snapshotHistoryRows_(ss);
+  if (!data.length) return;
   const cycleLenMin = CONFIG.CYCLE_DAYS * 24 * 60;
 
   const byCycle = {};
