@@ -31,6 +31,35 @@ const MANUAL_NICK  = '';
 // ║  1. ДИАГНОСТИКА — ТОЛЬКО ЧИТАЕТ                              ║
 // ╚══════════════════════════════════════════════════════════════╝
 // Запускать можно в любой момент: ни одна не пишет в таблицу.
+/** Пишет в журнал расход лимита ячеек файла и сетку каждого листа. */
+function reportSpreadsheetCellUsage() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  // Лимит расходует выделенная сетка, в том числе пустые и скрытые листы.
+  const sheets = ss.getSheets().map(function (sh) {
+    const rows = sh.getMaxRows(), columns = sh.getMaxColumns();
+    return { name: sh.getName(), rows: rows, columns: columns, cells: rows * columns };
+  }).sort(function (a, b) { return b.cells - a.cells || a.name.localeCompare(b.name); });
+  const cells = sheets.reduce(function (sum, sh) { return sum + sh.cells; }, 0);
+  const limit = CONFIG.SPREADSHEET_CELL_LIMIT;
+  const result = {
+    timestampUtc: new Date().toISOString(),
+    spreadsheetId: ss.getId(),
+    title: ss.getName(),
+    sheets: sheets,
+    cells: cells,
+    limitCells: limit,
+    percent: cells / limit * 100,
+    remainingCells: limit - cells,
+  };
+  Logger.log('Ячейки: ' + cells + ' / ' + limit + ' (' + result.percent.toFixed(3) +
+    '%), свободно ' + result.remainingCells + ', листов ' + sheets.length);
+  sheets.forEach(function (sh) {
+    Logger.log(sh.name + ': ' + sh.rows + ' × ' + sh.columns + ' = ' + sh.cells);
+  });
+  Logger.log('cell_usage ' + JSON.stringify(result));
+  return result;
+}
+
 // Сверка кэша points_by_cycle с историей наград из игры.
 //
 // Эталоны собираются вручную из окна «Активность — ник» и кладутся в
