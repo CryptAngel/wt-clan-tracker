@@ -1,6 +1,6 @@
 // Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
 // Настройки доступа и публикаций — docs/discord.md.
-const DISCORD_VERSION = '4.2.8';
+const DISCORD_VERSION = '4.2.9';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -346,23 +346,28 @@ function discordMenuItems_(sub, diag) {
 
 /** Цель почасового триггера: скан раз в SCAN_EVERY_H и кик-лист в окне. */
 function runDiscordHourly() {
+  return wtPerfRun_('runDiscordHourly', runDiscordHourlyMeasured_);
+}
+
+function runDiscordHourlyMeasured_() {
   // Триггер мог остаться от прежней установки: выключенный модуль молчит.
-  if (!wtModuleOn_('discord')) { log_('discord: модуль выключен (module_discord в Config), час пропущен'); return; }
+  if (!wtModuleOn_('discord')) { wtPerfFields_({ outcome: 'disabled' }); log_('discord: модуль выключен (module_discord в Config), час пропущен'); return; }
   // Замок короткий: скан дешёвый, пропуск часа безвреден, а ждать снимок
   // незачем. Ядро скана своего замка не берёт — вложенный releaseLock
   // снял бы этот (так снимок уже терял замок на миграции).
   const lock = LockService.getScriptLock();
-  if (!lock.tryLock(5000)) { log_('discord: замок занят, час пропущен'); return; }
+  if (!wtPerfSpan_('scriptLock', () => lock.tryLock(5000))) { wtPerfFields_({ outcome: 'lockBusy' }); log_('discord: замок занят, час пропущен'); return; }
   try {
     const ss  = SpreadsheetApp.getActiveSpreadsheet();
     const now = new Date();
     discordEnsureConfig_(ss);
-    if (discordScanDue_(ss, now)) discordScanCore_(ss, now);
-    if (discordKickDue_(ss, now)) discordPostKickList_(ss, now, false);
+    if (discordScanDue_(ss, now)) wtPerfSpan_('discordScan', () => discordScanCore_(ss, now));
+    if (discordKickDue_(ss, now)) wtPerfSpan_('discordKickList', () => discordPostKickList_(ss, now, false));
   } catch (e) {
+    wtPerfFields_({ outcome: 'error' });
     log_('runDiscordHourly: ' + e);
   } finally {
-    lock.releaseLock();
+    wtPerfSpan_('releaseLock', () => lock.releaseLock());
   }
 }
 

@@ -1059,13 +1059,28 @@ function maintHousekeeping_(ss, nicks, apply) {
 
 /** Чистка по расписанию: раз в цикл, со второго дня, если ещё не было. */
 function runMaintenanceScheduled() {
+  return wtPerfRun_('runMaintenanceScheduled', runMaintenanceScheduledMeasured_);
+}
+
+function runMaintenanceScheduledMeasured_() {
   const now = new Date();
   const cycle = getCycleNumber(now);
   const dayInCycle = Math.floor((now.getTime() - cycleStartMs_(cycle)) / 86400000);
-  if (dayInCycle < 1) return;
+  if (dayInCycle < 1) {
+    wtPerfFields_({ outcome: 'skippedDay' });
+    return;
+  }
   const props = PropertiesService.getScriptProperties();
-  if (props.getProperty(MAINT.AUTO_KEY) !== '1' || props.getProperty(MAINT.DONE_KEY) === String(cycle)) return;
-  runMaintenanceV5();
+  if (props.getProperty(MAINT.AUTO_KEY) !== '1') {
+    wtPerfFields_({ outcome: 'disabled' });
+    return;
+  }
+  if (props.getProperty(MAINT.DONE_KEY) === String(cycle)) {
+    wtPerfFields_({ outcome: 'alreadyDone' });
+    return;
+  }
+  const completed = wtPerfSpan_('maintenance', runMaintenanceV5);
+  wtPerfFields_({ outcome: completed ? 'completed' : 'incomplete' });
 }
 
 /** Включает автоматическую чистку после успешного боевого прогона в этом цикле. */

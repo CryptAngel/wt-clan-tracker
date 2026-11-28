@@ -516,8 +516,7 @@ function checkBoundarySnapshotTiming_(confirmQuarantine) {
   }
   Logger.log('Топ-5 по K.эфф: ' + ranked.map(p => p.nick + '(' + p.keff + '%)').join(', '));
   const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const hot = snapshotArchiveHotRows_(ss);
-  const allSnaps = snapshotHistoryRows_(ss, { nicks: ranked.map(p => p.nick) }, hot);
+  const allSnaps = snapshotHistoryRows_(ss, { nicks: ranked.map(p => p.nick) });
   const toQuarantine = [];
   ranked.forEach(p => {
     Logger.log('\n──────────────────────────────────────');
@@ -570,6 +569,8 @@ function checkBoundarySnapshotTiming_(confirmQuarantine) {
     Logger.log('Сначала восстанови архив в Snapshots, затем повтори карантин этих снимков.');
     return;
   }
+  // Холодные строки участвуют только в диагностике: переписываем рабочий лист.
+  const hot = snapshotArchiveHotRows_(ss);
   let qSh = ss.getSheetByName('🗄 Snapshot Quarantine');
   if (!qSh) {
     qSh = ss.insertSheet('🗄 Snapshot Quarantine');
@@ -582,7 +583,6 @@ function checkBoundarySnapshotTiming_(confirmQuarantine) {
   qSh.getRange(qSh.getLastRow()-toQuarantine.length+1, 8, toQuarantine.length, 1)
     .setValue(now);
   SpreadsheetApp.flush();
-  // Холодные строки участвуют только в диагностике: переписываем рабочий лист.
   const quarantinedSet = new Set(toQuarantine.map(r => tsToStr_(r[SC.TS]) + '|' + r[SC.NICK]));
   const remaining = hot.filter(r => !quarantinedSet.has(tsToStr_(r[SC.TS]) + '|' + r[SC.NICK]));
   if (remaining.length) snapSh.getRange(2, 1, remaining.length, SC_COLS).setValues(remaining);
@@ -995,10 +995,7 @@ function insertManualSnapshotRows() {
 
 function insertManualSnapshotRows_(manualRows, nick, role, join, allowSupplement, confirmMerge) {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const liveSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
-  const liveLR = liveSh.getLastRow();
-  const liveData = liveLR > 1 ? liveSh.getRange(2, 1, liveLR - 1, SC_COLS).getValues() : [];
-  const history = snapshotHistoryRows_(ss, { nick }, liveData);
+  const history = snapshotHistoryRows_(ss, { nick });
   // Guard: refuse to insert into a cycle that already has real data for this
   // nick — UNLESS ALLOW_SUPPLEMENT is explicitly enabled (supplement mode).
   const existingByCycle = {};
@@ -1040,7 +1037,8 @@ function insertManualSnapshotRows_(manualRows, nick, role, join, allowSupplement
     return;
   }
   // Архив участвует в проверке, а дополнение пишем только в рабочий лист.
-  const merged = liveData.concat(newRows);
+  const liveSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
+  const merged = snapshotArchiveHotRows_(ss).concat(newRows);
   merged.sort((a, b) => {
     const ta = tsToStr_(a[SC.TS]), tb = tsToStr_(b[SC.TS]);
     return ta < tb ? -1 : (ta > tb ? 1 : 0);

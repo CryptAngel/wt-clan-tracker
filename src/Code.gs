@@ -752,7 +752,7 @@ function runClanSnapshotMeasured_(forcedCycle) {
     // stale with no visible error (previously all of this shared one try/catch
     // with the write itself).
     try {
-      wtPerfSpan_('snapshotRosterEffects', () => snapshotRosterEffects_(ss, members, now));
+      wtPerfSpan_('snapshotRosterEffects', () => snapshotRosterEffects_(ss, members, now, lock));
 
       // Пересчёт очков прямо здесь, а не раз в сутки руками. Report он
       // пересобирает сам, поэтому отдельный rebuildReport_ не нужен — иначе
@@ -788,14 +788,18 @@ function runClanSnapshotMeasured_(forcedCycle) {
 
 // Последствия нового снимка для состава: уходы, переименования, last_seen,
 // строки Activity Log новичков. Общие для полного и лёгкого снимка.
-function snapshotRosterEffects_(ss, members, now) {
+function snapshotRosterEffects_(ss, members, now, lock) {
   const currentNicks = members.map(m => m.nick);
+  const hot = wtPerfSpan_('snapshotRosterHotRead', () => snapshotArchiveHotRows_(ss));
   // Roster diff (after write — matches original indexing) feeds BOTH
   // Alumni detection AND rename-candidate detection (Block 4.1) from a
   // single snapshot read instead of two.
-  const diff = wtPerfSpan_('snapshotRosterDiff', () => diffRoster_(ss, currentNicks));
-  applyInClanRenames_(ss, diff, members);
-  detectAlumni_(ss, diff.departed, diff.prevTs, now);
+  const diff = wtPerfSpan_('snapshotRosterDiff', () => diffRoster_(ss, currentNicks, hot));
+  const renamed = applyInClanRenames_(ss, diff, members);
+  // Type A меняет сами снимки. Такой путь перечитывает лист; обычный
+  // использует одну выборку для состава, ухода и сигнала активности.
+  const unchangedHot = renamed.length ? undefined : hot;
+  detectAlumni_(ss, diff.departed, diff.prevTs, now, unchangedHot, lock);
 
   if (diff.departed.length && diff.arrived.length) {
     const departedNicks = diff.departed.map(r => r[SC.NICK]);
@@ -804,7 +808,7 @@ function snapshotRosterEffects_(ss, members, now) {
   }
 
   // Signal 1: update last_seen for players whose total_activity changed
-  wtPerfSpan_('snapshotLastSeen', () => updateLastSeenFromTotal_(ss, members, now));
+  wtPerfSpan_('snapshotLastSeen', () => updateLastSeenFromTotal_(ss, members, now, unchangedHot));
 
   // Новичок получает строку Activity Log СЕЙЧАС, а не через цикл, когда
   // дойдёт профиль-скан. Без строки его не видит ни движок очков, ни
@@ -854,7 +858,7 @@ function runClanSnapshotLight_() {
       if (!m.onSnapshot) return;
       try { m.onSnapshot(ss); } catch (e) { log_(m.name + '.onSnapshot: ' + e); }
     });
-    try { wtPerfSpan_('snapshotRosterEffects', () => snapshotRosterEffects_(ss, members, now)); }
+    try { wtPerfSpan_('snapshotRosterEffects', () => snapshotRosterEffects_(ss, members, now, lock)); }
     catch (e) { log_('runClanSnapshotLight_: снимок записан, но разбор состава упал: ' + e); }
     log_('runClanSnapshotLight_: ' + members.length + ' members, без пересчёта очков');
     return out;
@@ -976,7 +980,7 @@ function ensureSnapshotRows_(sheet, needed) {
 // ╚══════════════════════════════════════╝
 
 // One-time migration: brings any older Activity Log schema up to the current
-// 13-col layout, one step at a time (id → specialization → replay columns).
+// layout, one step at a time (id → specialization → replay columns).
 // Idempotent — each step detects via header text before acting, so it's safe
 // to call on every touch of the sheet regardless of which version a given
 // spreadsheet is currently on.
@@ -985,14 +989,19 @@ function migrateActivityLogSchema_(ss) {
   if (!sh || sh.getLastRow() === 0) return;
 
   const lr = sh.getLastRow();
+  // Обычный путь не должен делать отдельный запрос за каждым заголовком.
+  // При вставке id сдвигаем и прочитанный массив: старые схемы мигрируют
+  // теми же шагами, а следующий вызов снова проверит фактический лист.
+  const headers = sh.getRange(1, 1, 1, Math.min(AL_COLS, sh.getMaxColumns())).getValues()[0];
 
   // Each column's name is checked at its OWN fixed position (AL layout), not
   // as "is the LAST column named X?": once a later column is appended, X is
   // no longer last, and that check re-appends X (plus everything after it)
   // on every call — duplicates grew 3 → 10 copies. The position check is
   // idempotent regardless of call count.
-  if (sh.getRange(1, AL.ID + 1).getValue() !== 'id') {
+  if (headers[AL.ID] !== 'id') {
     sh.insertColumnAfter(1);
+    headers.splice(AL.ID, 0, 'id');
     if (lr > 1) {
       const nicks = sh.getRange(2, 1, lr-1, 1).getValues().map(r => r[0]);
       const map   = getUidMap_();
@@ -1002,17 +1011,17 @@ function migrateActivityLogSchema_(ss) {
     log_('migrateActivityLogSchema_: id column inserted');
   }
 
-  if (sh.getRange(1, AL.SPEC + 1).getValue() !== 'specialization (~3ц)') {
+  if (headers[AL.SPEC] !== 'specialization (~3ц)') {
     sh.getRange(1, AL.SPEC + 1).setValue('specialization (~3ц)');
     log_('migrateActivityLogSchema_: specialization column set at position ' + (AL.SPEC+1));
   }
 
-  if (sh.getRange(1, AL.LAST_REPLAY_ID + 1).getValue() !== 'last_replay_id') {
+  if (headers[AL.LAST_REPLAY_ID] !== 'last_replay_id') {
     sh.getRange(1, AL.LAST_REPLAY_ID + 1).setValue('last_replay_id');
     log_('migrateActivityLogSchema_: last_replay_id column set at position ' + (AL.LAST_REPLAY_ID+1));
   }
 
-  if (sh.getRange(1, AL.REPLAY_BATTLES + 1).getValue() !== 'battles_by_cycle (~5ц)') {
+  if (headers[AL.REPLAY_BATTLES] !== 'battles_by_cycle (~5ц)') {
     sh.getRange(1, AL.REPLAY_BATTLES + 1).setValue('battles_by_cycle (~5ц)');
     sh.getRange(2, AL.REPLAY_BATTLES + 1, Math.max(1, lr-1), 1).setNumberFormat('@');
     log_('migrateActivityLogSchema_: battles_by_cycle column set at position ' + (AL.REPLAY_BATTLES+1));
@@ -1023,33 +1032,33 @@ function migrateActivityLogSchema_(ss) {
     sh.getRange(1, 14).setValue('(gap)');
   }
 
-  if (sh.getRange(1, AL.POINTS_HISTORY + 1).getValue() !== 'points_by_cycle (~10ц)') {
+  if (headers[AL.POINTS_HISTORY] !== 'points_by_cycle (~10ц)') {
     sh.getRange(1, AL.POINTS_HISTORY + 1).setValue('points_by_cycle (~10ц)');
     if (lr > 1) sh.getRange(2, AL.POINTS_HISTORY + 1, lr-1, 1).setNumberFormat('@');
     log_('migrateActivityLogSchema_: points_by_cycle column set');
   }
 
-  if (sh.getRange(1, AL.POINTS_LIFETIME + 1).getValue() !== 'points_lifetime') {
+  if (headers[AL.POINTS_LIFETIME] !== 'points_lifetime') {
     sh.getRange(1, AL.POINTS_LIFETIME + 1).setValue('points_lifetime');
     log_('migrateActivityLogSchema_: points_lifetime column set');
   }
 
-  if (sh.getRange(1, AL.LAST_PROC_CYCLE + 1).getValue() !== 'last_proc_cycle') {
+  if (headers[AL.LAST_PROC_CYCLE] !== 'last_proc_cycle') {
     sh.getRange(1, AL.LAST_PROC_CYCLE + 1).setValue('last_proc_cycle');
     log_('migrateActivityLogSchema_: last_proc_cycle column set');
   }
 
-  if (sh.getRange(1, AL.LAST_PROC_TOTAL + 1).getValue() !== 'last_proc_total') {
+  if (headers[AL.LAST_PROC_TOTAL] !== 'last_proc_total') {
     sh.getRange(1, AL.LAST_PROC_TOTAL + 1).setValue('last_proc_total');
     log_('migrateActivityLogSchema_: last_proc_total column set');
   }
 
-  if (sh.getRange(1, AL.POINTS_STATUS + 1).getValue() !== 'points_status') {
+  if (headers[AL.POINTS_STATUS] !== 'points_status') {
     sh.getRange(1, AL.POINTS_STATUS + 1).setValue('points_status');
     log_('migrateActivityLogSchema_: points_status column set');
   }
 
-  if (sh.getRange(1, AL.POINTS_CYCLE_STATUS + 1).getValue() !== 'points_cycle_status') {
+  if (headers[AL.POINTS_CYCLE_STATUS] !== 'points_cycle_status') {
     sh.getRange(1, AL.POINTS_CYCLE_STATUS + 1).setValue('points_cycle_status');
     if (lr > 1) {
       sh.getRange(2, AL.POINTS_CYCLE_STATUS + 1, lr-1, 1).setNumberFormat('@');
@@ -1067,8 +1076,7 @@ function migrateActivityLogSchema_(ss) {
     { idx: AL.INITIAL_TOTAL,   name: 'initial_total'   },
     { idx: AL.CYCLES_LIFETIME, name: 'cycles_lifetime' },
   ].forEach(col => {
-    const cur = sh.getLastColumn() >= col.idx + 1
-      ? sh.getRange(1, col.idx + 1).getValue() : '';
+    const cur = headers[col.idx] || '';
     if (cur !== col.name) {
       sh.getRange(1, col.idx + 1).setValue(col.name);
       if (lr > 1) sh.getRange(2, col.idx + 1, lr-1, 1).setValue(0);
@@ -1078,8 +1086,7 @@ function migrateActivityLogSchema_(ss) {
 
   // vacation flag — officer-set, excludes from kick list
   {
-    const cur = sh.getLastColumn() >= AL.ON_VACATION + 1
-      ? sh.getRange(1, AL.ON_VACATION + 1).getValue() : '';
+    const cur = headers[AL.ON_VACATION] || '';
     if (cur !== 'on_vacation') {
       sh.getRange(1, AL.ON_VACATION + 1).setValue('on_vacation');
       if (lr > 1) sh.getRange(2, AL.ON_VACATION + 1, lr-1, 1).setValue(false);
@@ -1094,7 +1101,7 @@ function migrateActivityLogSchema_(ss) {
 // This is a coarse upper-bound (login could've happened any time between
 // snapshots) — merged against Signal 2 (Replay API, exact) via mergeLastSeen_,
 // keeping whichever timestamp is more recent.
-function updateLastSeenFromTotal_(ss, currentMembers, now) {
+function updateLastSeenFromTotal_(ss, currentMembers, now, hotRows) {
   // Миграция без своего замка: единственный вызов — из runClanSnapshot,
   // который уже держит скриптовый замок. Замок в GAS один на скрипт:
   // повторный tryLock в том же выполнении проходит сразу, а releaseLock
@@ -1113,7 +1120,7 @@ function updateLastSeenFromTotal_(ss, currentMembers, now) {
   if (snapLR <= 2) return; // need at least 2 data rows
 
   // Read TS + CYCLE + NICK + TOTAL columns
-  const allRows = snapSh.getRange(2, 1, snapLR-1, 4).getValues();
+  const allRows = hotRows === undefined ? snapSh.getRange(2, 1, snapLR-1, 4).getValues() : hotRows;
 
   // Get all unique timestamps, find the previous one.
   // Sort explicitly — ISO 8601 strings sort lexicographically = chronologically.
@@ -1245,12 +1252,12 @@ function migrateAlumniSchema_(ss) {
 // Called AFTER writeToSnapshots_ — mirrors the original indexing (the newly-
 // written snapshot is now "latest", the one before it is "previous").
 // Feeds BOTH detectAlumni_ (departed) and rename detection (departed+arrived).
-function diffRoster_(ss, currentNicks) {
+function diffRoster_(ss, currentNicks, hotRows) {
   const snapSh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const lr = snapSh.getLastRow();
   if (lr <= 1) return { departed: [], arrived: [], prevTs: null };
 
-  const data = snapSh.getRange(2, 1, lr-1, 7).getValues();
+  const data = hotRows === undefined ? snapSh.getRange(2, 1, lr-1, 7).getValues() : hotRows;
   // Sort explicitly — see updateLastSeenFromTotal_ for why Set insertion
   // order alone isn't safe (broken by the backup-recovery append incident).
   const timestamps = [...new Set(data.map(r => tsToStr_(r[SC.TS])))].sort();
@@ -1347,7 +1354,7 @@ function applyInClanRenames_(ss, diff, members) {
   return pairs;
 }
 
-function detectAlumni_(ss, departedRows, prevTs, now) {
+function detectAlumni_(ss, departedRows, prevTs, now, hotRows, lock) {
   migrateAlumniSchema_(ss); // self-heal — cheap no-op once already migrated
   if (!departedRows.length) return;
 
@@ -1365,7 +1372,7 @@ function detectAlumni_(ss, departedRows, prevTs, now) {
 
   const departing = departedRows.filter(r => !existingAlum.has(r[SC.NICK] + '|' + tsToStr_(prevTs)));
   if (!departing.length) return;
-  const snapsByNick = snapshotsByNick_(snapshotHistoryRows_(ss, { nicks: departing.map(r => r[SC.NICK]) }));
+  const snapsByNick = snapshotsByNick_(snapshotHistoryRows_(ss, { nicks: departing.map(r => r[SC.NICK]) }, hotRows, lock));
 
   const newAlum = [];
   departing.forEach(row => {
@@ -1777,7 +1784,12 @@ function rebuildReport_(ss, historyByNick) {
     } else {
       // Fallback path: old calcDeltas_ (pre-recalculation)
       if (!historyByNick) {
-        historyByNick = snapshotsByNick_(snapshotHistoryRows_(ss, { nicks: current.map(r => r[SC.NICK]) }, allSnaps));
+        const fallbackNicks = current.filter(function (row) {
+          const cached = alogMap[row[SC.NICK]];
+          const points = cached && decodePointsHistory_(cached[AL.POINTS_HISTORY]);
+          return !points || !Object.keys(points).length;
+        }).map(row => row[SC.NICK]);
+        historyByNick = snapshotsByNick_(snapshotHistoryRows_(ss, { nicks: fallbackNicks }));
       }
       const acts  = calcDeltas_(historyByNick[nick]);
       const n     = acts.length;
@@ -2977,19 +2989,45 @@ function validateMembers_(members) {
   return true;
 }
 
+function configReadReset_() {
+  if (WT_PERF_) WT_PERF_.configRows = null;
+}
+
+function configRead_(ss) {
+  const rows = wtPerfSpan_('configRead', () => ss.getSheetByName(SHEETS.CONFIG).getDataRange().getValues());
+  wtPerfCount_('configSheetReads');
+  return rows;
+}
+
 function getConfig_(ss, key) {
-  const sh = ss.getSheetByName(SHEETS.CONFIG);
-  const d  = sh.getDataRange().getValues();
-  const r  = d.find(r => r[0]===key);
-  return r ? r[1].toString() : null;
+  let row;
+  if (WT_PERF_ && CONFIG.RUN_CACHED_SHEET_KEYS.has(key)) {
+    const cache = WT_PERF_.configRows || (WT_PERF_.configRows = new Map());
+    const id = ss.getId();
+    const cached = cache.get(id);
+    row = cached && cached.find(r => r[0] === key);
+    // Модули дописывают отсутствующие настройки через appendRow.
+    if (!row) {
+      const rows = configRead_(ss).filter(r => CONFIG.RUN_CACHED_SHEET_KEYS.has(r[0]));
+      cache.set(id, rows);
+      row = rows.find(r => r[0] === key);
+    }
+  } else {
+    row = configRead_(ss).find(r => r[0] === key);
+  }
+  return row ? row[1].toString() : null;
 }
 
 function setConfig_(ss, key, value) {
   const sh = ss.getSheetByName(SHEETS.CONFIG);
-  const d  = sh.getDataRange().getValues();
+  // Положение строки могло измениться с момента чтения настройки.
+  const d  = configRead_(ss);
   const ri = d.findIndex(r => r[0]===key);
+  configReadReset_();
   if (ri>=0) sh.getRange(ri+1, 2).setValue(value);
   else        sh.appendRow([key, value, '']);
+  // Следующее чтение получает значение Sheets: null очищает ячейку,
+  // формула вычисляется, а строка может быть приведена к другому типу.
 }
 
 // Normalize role strings from the clan page.
@@ -3968,6 +4006,7 @@ function tidyConfig() {
 }
 
 function tidyConfig_(ss) {
+  configReadReset_();
   const sh = ss.getSheetByName(SHEETS.CONFIG);
   if (!sh) return;
   const lr = sh.getLastRow();
@@ -4013,12 +4052,14 @@ function tidyConfig_(ss) {
   });
 
   // Переписываем лист целиком: значения, затем оформление.
+  configReadReset_();
   if (lr > 1) {
     sh.getRange(2, 1, lr - 1, 3).clearContent().clearFormat().clearDataValidations();
   }
   sh.getRange(2, 1, out.length, 3).setValues(out.map(function (r) {
     return r.map(function (v) { return (typeof v === 'string' && /^[=+\-@]/.test(v)) ? "'" + v : v; });
   }));
+  configReadReset_();
   style.forEach(function (st, i) {
     const r = sh.getRange(i + 2, 1, 1, 3);
     if (st === 'head')    r.setFontWeight('bold').setBackground('#1a1a2e').setFontColor('#ffffff');

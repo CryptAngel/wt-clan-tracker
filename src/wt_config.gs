@@ -1,8 +1,16 @@
 // Версия и настройки кода; переопределения — в ⚙️ Config, секреты — в wt_secrets.gs.
 // Растёт при изменении ядра — вместе с git-тегом и записью в CHANGELOG.md.
-const VERSION = '4.2.17';
+const VERSION = '4.2.18';
 
 const CONFIG = {
+  // Только ручные настройки. Состояние могут одновременно менять
+  // обработчики с разными замками, поэтому оно всегда читается из листа.
+  RUN_CACHED_SHEET_KEYS: new Set([
+    'clan_url', 'cycle_anchor', 'goal_target', 'kick_keff_threshold',
+    'module_discord', 'module_squadron', 'module_sqbreplay',
+    'sqb_windows', 'sqb_probe_budget', 'sqb_daily_report', 'sqr_poll_sergeant',
+    'discord_scan_every_h', 'discord_dead_hours_utc', 'discord_notify_changes', 'discord_badge_color',
+  ]),
   SPREADSHEET_CELL_LIMIT: 20000000,
   // Текущий цикл и 15 завершённых остаются в рабочем листе; полная история — в архиве.
   SNAPSHOT_ARCHIVE_HOT_AGE: 15,

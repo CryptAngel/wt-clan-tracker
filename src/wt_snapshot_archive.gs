@@ -119,53 +119,99 @@ function snapshotArchiveCheckCommitted_(lastRow, committed) {
 }
 
 function snapshotArchiveRead_(sheet, committed = Number(PropertiesService.getScriptProperties()
-  .getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY))) {
+  .getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY)), reuseValidation = false) {
   if (!sheet) return { byNick: new Map(), purgedThrough: new Map(), lastRow: 0 };
   const lastRow = sheet.getLastRow();
   snapshotArchiveCheckCommitted_(lastRow, committed);
-  const cells = lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, SNAPSHOT_ARCHIVE.COLS).getValues() : [];
+  const cells = wtPerfSpan_('snapshotArchiveCells', function () {
+    return lastRow > 1 ? sheet.getRange(2, 1, lastRow - 1, SNAPSHOT_ARCHIVE.COLS).getValues() : [];
+  });
   wtPerfCount_('snapshotArchiveColdRows', cells.length);
   wtPerfCount_('snapshotArchiveColdCells', cells.length * SNAPSHOT_ARCHIVE.COLS);
-  return snapshotArchiveParse_(cells);
+  let cache = null, key = null, verified = false;
+  if (reuseValidation) {
+    try {
+      key = snapshotArchiveValidationKey_(cells);
+      cache = CacheService.getScriptCache();
+      verified = !!key && cache.get(key) === 'verified';
+    } catch (e) { cache = null; key = null; }
+  }
+  const state = snapshotArchiveParse_(cells, verified);
+  if (verified) wtPerfCount_('snapshotArchiveValidationHits');
+  else {
+    wtPerfCount_('snapshotArchiveFullValidations');
+    // Отметка относится к точным байтам всех A:F, включая порядок и
+    // подписи. При правке листа ключ изменится без обработчика onEdit.
+    // CacheService хранит только отметку, не снимки или список ников.
+    if (cache && key) {
+      try { cache.put(key, 'verified', 21600); } catch (e) { /* полный путь уже проверен */ }
+    }
+  }
+  return state;
 }
 
-function snapshotArchiveParse_(cells) {
-  const byNick = new Map();
-  const purgedThrough = new Map();
-  cells.forEach(function (entry, i) {
-    const [kind, cycle, subject, count, payload, hash] = entry;
-    const invalid = 'Snapshot Archive: повреждена строка ' + (i + 2);
-    if (typeof payload !== 'string' || snapshotArchiveDigest_(entry, i + 2) !== hash) throw new Error(invalid);
-    const name = JSON.parse(subject);
-    if (kind === 'chunk' && typeof name === 'string' && name && Number.isInteger(cycle) && cycle > 0 &&
-        Number.isInteger(count) && count > 0) {
-      const chunks = byNick.get(name) || [];
-      chunks.push({ cycle, count, payload });
-      byNick.set(name, chunks);
-    } else if (kind === 'rename' && typeof name === 'string' && name && cycle === '' && count === '') {
-      const newNick = JSON.parse(payload);
-      if (typeof newNick !== 'string' || !newNick || newNick === name) throw new Error(invalid);
-      const moved = byNick.get(name);
-      if (moved) {
-        byNick.set(newNick, (byNick.get(newNick) || []).concat(moved));
-        byNick.delete(name);
-      }
-    } else if (kind === 'purge' && name === null && cycle === '' && count === '') {
-      const targets = JSON.parse(payload);
-      if (!Array.isArray(targets)) throw new Error(invalid);
-      targets.forEach(function (target) {
-        if (!Array.isArray(target) || typeof target[0] !== 'string' || !target[0] || !Number.isFinite(target[1])) {
-          throw new Error(invalid);
-        }
-        const [nick, through] = target;
-        byNick.delete(nick);
-        purgedThrough.set(nick, Math.max(purgedThrough.get(nick) ?? -Infinity, through));
-      });
-    } else {
-      throw new Error(invalid);
-    }
+function snapshotArchiveValidationKey_(cells) {
+  // JSON.stringify не различает, например, Date и строку ISO. Нештатные
+  // типы отправляем в исходный валидатор, не доверяя такой сериализации.
+  if (cells.some(function (row) {
+    return row.length !== SNAPSHOT_ARCHIVE.COLS || row.some(function (cell) {
+      return typeof cell !== 'string' && !(typeof cell === 'number' && Number.isFinite(cell));
+    });
+  })) return null;
+  return wtPerfSpan_('snapshotArchiveFingerprint', function () {
+    const bytes = JSON.stringify(cells);
+    const hash = Utilities.base64Encode(Utilities.computeDigest(
+      Utilities.DigestAlgorithm.SHA_256, bytes, Utilities.Charset.UTF_8));
+    return 'WT_SNAP_VALID_V1:' + cells.length + ':' + hash;
   });
-  return { byNick, purgedThrough, lastRow: cells.length + 1 };
+}
+
+function snapshotArchiveParse_(cells, verified = false) {
+  if (!verified) wtPerfSpan_('snapshotArchiveVerify', function () {
+    cells.forEach(function (entry, i) {
+      if (typeof entry[4] !== 'string' || snapshotArchiveDigest_(entry, i + 2) !== entry[5]) {
+        throw new Error('Snapshot Archive: повреждена строка ' + (i + 2));
+      }
+    });
+  });
+  return wtPerfSpan_('snapshotArchiveIndex', function () {
+    const byNick = new Map();
+    const purgedThrough = new Map();
+    cells.forEach(function (entry, i) {
+      const [kind, cycle, subject, count, payload] = entry;
+      const invalid = 'Snapshot Archive: повреждена строка ' + (i + 2);
+      if (typeof payload !== 'string') throw new Error(invalid);
+      const name = JSON.parse(subject);
+      if (kind === 'chunk' && typeof name === 'string' && name && Number.isInteger(cycle) && cycle > 0 &&
+          Number.isInteger(count) && count > 0) {
+        const chunks = byNick.get(name) || [];
+        chunks.push({ cycle, count, payload });
+        byNick.set(name, chunks);
+      } else if (kind === 'rename' && typeof name === 'string' && name && cycle === '' && count === '') {
+        const newNick = JSON.parse(payload);
+        if (typeof newNick !== 'string' || !newNick || newNick === name) throw new Error(invalid);
+        const moved = byNick.get(name);
+        if (moved) {
+          byNick.set(newNick, (byNick.get(newNick) || []).concat(moved));
+          byNick.delete(name);
+        }
+      } else if (kind === 'purge' && name === null && cycle === '' && count === '') {
+        const targets = JSON.parse(payload);
+        if (!Array.isArray(targets)) throw new Error(invalid);
+        targets.forEach(function (target) {
+          if (!Array.isArray(target) || typeof target[0] !== 'string' || !target[0] || !Number.isFinite(target[1])) {
+            throw new Error(invalid);
+          }
+          const [nick, through] = target;
+          byNick.delete(nick);
+          purgedThrough.set(nick, Math.max(purgedThrough.get(nick) ?? -Infinity, through));
+        });
+      } else {
+        throw new Error(invalid);
+      }
+    });
+    return { byNick, purgedThrough, lastRow: cells.length + 1 };
+  });
 }
 
 function snapshotArchiveDecode_(chunk, nick) {
@@ -242,7 +288,7 @@ function snapshotArchiveMerge_(hot, state, options) {
   return rows.sort(function (a, b) { return a.ms - b.ms; }).map(function (entry) { return entry.row; });
 }
 
-function snapshotHistoryRows_(ss, options) {
+function snapshotHistoryRows_(ss, options, hotRows, lock) {
   options = options || {};
   const hadArchive = snapshotArchiveConfigured_();
   // Читаем горячий лист первым: прерванный перенос может дать дубль,
@@ -250,7 +296,9 @@ function snapshotHistoryRows_(ss, options) {
   const readHot = function () {
     return wtPerfSpan_('snapshotArchiveHotRead', function () { return snapshotArchiveHotRows_(ss); });
   };
-  let hot = readHot();
+  // Переиспользуем строки, прочитанные под тем же ScriptLock: иначе
+  // restore мог отвязать архив до проверки hadArchive.
+  let hot = hotRows !== undefined && lock && lock.hasLock() ? hotRows : readHot();
   const state = snapshotArchiveState_(ss, options);
   // Восстановление отвязывает архив только после проверки горячей копии.
   if (!state && hadArchive && !snapshotArchiveConfigured_()) hot = readHot();
@@ -260,12 +308,19 @@ function snapshotHistoryRows_(ss, options) {
 function snapshotArchiveState_(ss, options) {
   if (!snapshotArchiveMayContain_(options.fromMs)) return null;
   return wtPerfSpan_('snapshotArchiveColdRead', function () {
-    const props = PropertiesService.getScriptProperties();
-    // Старый внешний лист доступен после миграции, но новые блоки
-    // увеличивают отметку уже на локальном листе.
-    const committed = Number(props.getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY));
-    const sheet = snapshotArchiveOpen_(ss);
-    return sheet ? snapshotArchiveRead_(sheet, committed) : null;
+    const started = Date.now();
+    try {
+      const props = PropertiesService.getScriptProperties();
+      // Старый внешний лист доступен после миграции, но новые блоки
+      // увеличивают отметку уже на локальном листе.
+      const committed = Number(props.getProperty(SNAPSHOT_ARCHIVE.LAST_ROW_KEY));
+      const sheet = wtPerfSpan_('snapshotArchiveOpen', function () { return snapshotArchiveOpen_(ss); });
+      return sheet ? snapshotArchiveRead_(sheet, committed, true) : null;
+    } finally {
+      // В stage остаётся исключительное время. Этот итог сопоставим со
+      // старым coldRead, до выделения вложенных измерений.
+      wtPerfCount_('snapshotArchiveHistoryMs', Math.max(0, Date.now() - started));
+    }
   });
 }
 
