@@ -29,3 +29,22 @@ desktop.ini
 .DS_Store
 .vscode/
 .idea/
+
+# Local extensions, working notes and replay-related data
+/src/wt_sqbreplay*.gs
+/src/wt_replaytest*.gs
+/src/wt_vendor_fzstd.gs
+/docs/replay-parser.md
+/docs/sqr-discord-maps.md
+/tools/replay/
+/tools/analytics/
+/tools/manual-snapshot/
+/tools/harness/coverage.js
+/tools/harness/poll-selection.js
+/tools/harness/reliability.js
+/tools/harness/reporting.js
+/tools/harness/sqbreplay.js
+/tools/harness/squads.js
+*.wrpl
+*.sqra
+*.pk

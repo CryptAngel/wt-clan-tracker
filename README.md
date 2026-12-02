@@ -174,3 +174,9 @@ docs/                   documentation (Russian)
 .clasp.example.json     template for .clasp.json (your script ID)
 CHANGELOG.md
 ```
+
+## License
+
+This project is available under the [PolyForm Noncommercial License 1.0.0](LICENSE). See [NOTICE](NOTICE) for attribution.
+
+This tracker is provided “as is”, without warranty. Use it at your own risk.
