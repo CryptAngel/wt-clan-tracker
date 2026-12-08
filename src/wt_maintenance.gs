@@ -519,6 +519,11 @@ function dryRunMaintenanceV5() {
   const anchors = snapshotAnchors_(history, t0);
   const ratingFrom = maintRecentFromMs_(t0);
   const purgeInfo = buildPurgeList_(ss, currentCycle, history, anchors, ratingFrom);
+  const hotNicks = new Set(data.map(function (row) { return row[SC.NICK]; }));
+  purgeInfo.purge.forEach(function (nick) {
+    if (!hotNicks.has(nick)) delete purgeInfo.reasons[nick];
+  });
+  purgeInfo.purge = purgeInfo.purge.filter(function (nick) { return hotNicks.has(nick); });
   const purgeSet = Object.create(null);
   purgeInfo.purge.forEach(function (n) { purgeSet[n] = true; });
 
