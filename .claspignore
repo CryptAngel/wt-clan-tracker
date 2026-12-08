@@ -3,3 +3,5 @@
 !appsscript.json
 !*.gs
 wt_secrets.example.gs
+
+zz_temp_manual_tools.gs
