@@ -1834,16 +1834,12 @@ function repairMissedDepartures_(apply) {
 }
 
 
-/** Ручной поиск боёв от одного известного игрока: «ник» или «ник, часов назад» (по умолчанию 24). */
-function sqrFindByNickPrompt() {
-  const ui = SpreadsheetApp.getUi();
-  const a = ui.prompt('🔎 Найти бои по нику', 'Ник игрока, который точно играл. Через запятую — за сколько часов искать (по умолчанию 24, не больше 72):', ui.ButtonSet.OK_CANCEL);
-  if (a.getSelectedButton() !== ui.Button.OK) return;
-  const parts = a.getResponseText().split(',');
-  const seed = parts[0].trim();
-  const hours = Math.min(72, Math.max(1, Number(parts[1]) || 24));
-  if (!seed) return;
-  const r = sqrRun_('findnick', function (ss, now) {
+/** Ищет бои, начиная с игрока; предназначена для вызова из редактора и кода. */
+function sqrFindByNick(seed, hours) {
+  seed = String(seed || '').trim();
+  hours = Math.min(72, Math.max(1, Number(hours) || 24));
+  if (!seed) throw new Error('Укажите ник игрока');
+  return sqrRun_('findnick', function (ss, now) {
     const t0 = Date.now(), from = now.getTime() - hours * 3600000;
     const roster = sqrRoster_(ss, true), known = sqrKnownSessions_(ss);
     const found = {}, seen = {}, queue = [seed];
@@ -1911,7 +1907,18 @@ function sqrFindByNickPrompt() {
       (stop ? ', остановка: ' + stop + ' — запустите ещё раз' : '') +
       (failed.length ? '\n' + failed.slice(0, 5).join('\n') : '') };
   });
-  sqrAlert_('🔎 ' + (r && r.summary || 'см. журнал'));
+}
+
+/** Запускает поиск боёв по нику из меню. */
+function sqrFindByNickPrompt() {
+  const ui = SpreadsheetApp.getUi();
+  const a = ui.prompt('🔎 Найти бои по нику', 'Ник игрока, который точно играл. Через запятую — за сколько часов искать (по умолчанию 24, не больше 72):', ui.ButtonSet.OK_CANCEL);
+  if (a.getSelectedButton() !== ui.Button.OK) return;
+  const parts = a.getResponseText().split(',');
+  const seed = parts[0].trim();
+  if (!seed) return;
+  const result = sqrFindByNick(seed, parts[1]);
+  sqrAlert_('🔎 ' + (result && result.summary || 'см. журнал'));
 }
 
 function sqrSendMissingCardsApply() {
