@@ -1832,3 +1832,112 @@ function repairMissedDepartures_(apply) {
   if (!apply) { Logger.log('это только план — применить: repairMissedDeparturesApply()'); return; }
   alumSh.getRange(alumSh.getLastRow() + 1, 1, add.length, AA_COLS).setValues(add);
 }
+
+
+/** Ручной поиск боёв от одного известного игрока: «ник» или «ник, часов назад» (по умолчанию 24). */
+function sqrFindByNickPrompt() {
+  const ui = SpreadsheetApp.getUi();
+  const a = ui.prompt('🔎 Найти бои по нику', 'Ник игрока, который точно играл. Через запятую — за сколько часов искать (по умолчанию 24, не больше 72):', ui.ButtonSet.OK_CANCEL);
+  if (a.getSelectedButton() !== ui.Button.OK) return;
+  const parts = a.getResponseText().split(',');
+  const seed = parts[0].trim();
+  const hours = Math.min(72, Math.max(1, Number(parts[1]) || 24));
+  if (!seed) return;
+  const r = sqrRun_('findnick', function (ss, now) {
+    const t0 = Date.now(), from = now.getTime() - hours * 3600000;
+    const roster = sqrRoster_(ss, true), known = sqrKnownSessions_(ss);
+    const found = {}, seen = {}, queue = [seed];
+    let requests = 0, errors = 0;
+    // Напарников берём из составов найденных боёв: так находится и второй отряд.
+    // Пауза и потолок запросов — Replay API отвечает HTML вместо JSON при частых запросах.
+    while (queue.length && requests < 20 && Date.now() - t0 < 90000) {
+      const nick = queue.shift();
+      if (seen[nick]) continue;
+      seen[nick] = true;
+      for (let page = 1; page <= SQR.POLL_MAX_PAGES; page++) {
+        if (requests) Utilities.sleep(2000);
+        requests++;
+        const res = fetchReplaysForPlayer_(nick, SQR.POLL_LIMIT, page, 'clanBattle');
+        if (!res.ok) { errors++; sqrLog_('findnick', 0, nick + ', стр. ' + page + ': ' + res.error); break; }
+        const items = res.items || [];
+        let oldest = Infinity;
+        items.forEach(function (it) {
+          if (!it || !it.clanBattle) return;
+          const end = (it.endTime || 0) * 1000;
+          if (end > 0) oldest = Math.min(oldest, end);
+          const x = sqrItem_(it, roster);
+          if (!x || !x.completed || x.start < from) return;
+          found[x.sid] = x;
+          x.ours.forEach(function (n) { if (roster.nicks[n] && !seen[n]) queue.push(n); });
+        });
+        if (items.length < SQR.POLL_LIMIT || oldest < from) break;
+      }
+    }
+    const todo = Object.keys(found).filter(function (sid) { return !known[sid]; })
+      .sort(function (p, q) { return found[p].start - found[q].start; });
+    const st = sqrState_(), failed = [];
+    let done = 0, cards = 0, cardsBlocked = false, stop = '';
+    // Игроки найденных боёв попадают в оперативный опрос (pollRecent) — так же, как после обычного опроса.
+    st.pollRecent = st.pollRecent || {};
+    Object.keys(found).forEach(function (sid) {
+      const f = found[sid], played = f.end || f.start;
+      if (played && now.getTime() - played < SQR.LOOKBACK_H * 3600000) {
+        (f.ours || []).forEach(function (n) { if (roster.nicks[n]) st.pollRecent[n] = Math.max(st.pollRecent[n] || 0, played); });
+      }
+    });
+    for (let i = 0; i < todo.length; i++) {
+      if (Date.now() - t0 > 240000) { stop = 'бюджет времени'; break; }
+      const sid = todo[i], f = found[sid];
+      const P = { tries: 0, map: f.map, start: f.start, end: f.end, members: f.members, theirs: f.theirs };
+      const x = sqrProcess_(ss, sid, P, null, roster, now);
+      if (!x.ok) { failed.push(sid + ': ' + x.reason); continue; }
+      if (x.queue) sqrQueueCard_(st, sid, x.queue);
+      if (x.rate) (st.rate = st.rate || {})[sid] = { at: now.getTime() };
+      delete st.pend[sid]; delete st.live[sid];
+      sqrRetryDone_(ss, sid);
+      done++;
+      // Старый бой карточку при разборе не получает (CARD_MAX_AGE_MIN): отправляем сами, по порядку.
+      if (!x.posted && !x.queue && !cardsBlocked) {
+        const s = (sqrSendCardFromArchive_(ss, sid, now) || {}).summary || '';
+        if (/карточка отправлена/.test(s)) cards++;
+        else if (/Discord не принял/.test(s)) cardsBlocked = true;
+        Utilities.sleep(2000);
+      }
+    }
+    sqrSaveState_(st);
+    return { summary: 'ник ' + seed + ', за ' + hours + ' ч: в выдаче ' + Object.keys(found).length + ', новых ' + todo.length +
+      ', разобрано ' + done + ', карточек ' + cards + ', ошибок разбора ' + failed.length + ', ошибок запросов ' + errors +
+      (cardsBlocked ? ', карточки остановил Discord (429/1015) — повторите' : '') +
+      (stop ? ', остановка: ' + stop + ' — запустите ещё раз' : '') +
+      (failed.length ? '\n' + failed.slice(0, 5).join('\n') : '') };
+  });
+  sqrAlert_('🔎 ' + (r && r.summary || 'см. журнал'));
+}
+
+function sqrSendMissingCardsApply() {
+  if (typeof sqrRun_ !== 'function') { Logger.log('wt_sqbreplay.gs не найден'); return; }
+  const r = sqrRun_('sendmissing', function (ss, now) {
+    const t0 = Date.now();
+    // От старых к новым: Discord показывает карточки в порядке отправки.
+    const rows = sqrReadBattles_(ss, function (b) {
+      return String(b.day).indexOf(SQR_SEND_MISSING_DAY) === 0 && !b.msg_id &&
+        SQR_SEND_MISSING_SKIP.indexOf(String(b.session_id)) < 0;
+    }).sort(function (a, b) {
+      const x = parseSnapTs_(a.started_utc), y = parseSnapTs_(b.started_utc);
+      return (x ? x.getTime() : 0) - (y ? y.getTime() : 0);
+    });
+    let sent = 0, skipped = 0, stop = '';
+    for (let i = 0; i < rows.length; i++) {
+      if (Date.now() - t0 > 200000) { stop = 'бюджет времени'; break; }
+      const s = sqrSendCardFromArchive_(ss, String(rows[i].session_id), now).summary || '';
+      if (/карточка отправлена/.test(s)) sent++;
+      // После отказа Discord остальные пойдут вне порядка и упрутся в тот же 429/1015.
+      else if (/Discord не принял/.test(s)) { stop = s; break; }
+      else skipped++;
+      Utilities.sleep(2500);
+    }
+    return { summary: 'всего без карточки ' + rows.length + ', отправлено ' + sent + ', пропущено ' + skipped +
+      (stop ? ', остановка: ' + stop + ' — запустите ещё раз' : '') };
+  });
+  sqrAlert_('📨 ' + (r && r.summary || 'см. журнал'));
+}
