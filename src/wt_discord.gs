@@ -1,6 +1,6 @@
 // Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
 // Настройки доступа и публикаций — docs/discord.md.
-const DISCORD_VERSION = '4.2.10';
+const DISCORD_VERSION = '4.2.11';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -299,6 +299,7 @@ function wtModule_discord() {
   return {
     name: 'discord', title: '💬 Discord', version: DISCORD_VERSION, order: 20,
     postSeasonSchedule: discordSeasonSchedule_,
+    notifyAdmins: function (text) { return discordHookSend_('DISCORD_KICK_WEBHOOK', { content: text }); },
     menu: function (ui, diag) { return discordMenuItems_(ui.createMenu('💬 Discord'), diag); },
     installTriggers: discordInstallTrigger_,
     configActions: function (withLock) {

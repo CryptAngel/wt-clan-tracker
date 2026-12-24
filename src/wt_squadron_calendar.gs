@@ -18,13 +18,20 @@ function wtSqbScheduleTarget_(now) {
     ? local.getUTCFullYear() + 'S' + (Math.floor(local.getUTCMonth() / 2) + 1) : wtSqbSeasonId_(now);
 }
 
-function wtSqbScheduleParse_(text) {
-  const t = String(text || ''), sm = t.match(/Сезон\s+(\d{2})\.(\d{2})\.(\d{4})\s*[—–-]\s*(\d{2})\.(\d{2})\.(\d{4})/);
-  if (!sm) return null;
-  const from = sm[3] + '-' + sm[2] + '-' + sm[1], to = sm[6] + '-' + sm[5] + '-' + sm[4];
-  const year = Number(sm[3]), month = Number(sm[2]);
+// Английская тема пишет год один раз, «(01.11 - 31.12.2026)», и только в заголовке. Без
+// заголовка сезон задаёт fallbackSeason: даты недель всё равно обязаны его покрыть.
+function wtSqbScheduleParse_(text, fallbackSeason) {
+  const t = String(text || '');
+  const sm = t.match(/Сезон\s+(\d{2})\.(\d{2})\.(\d{4})\s*[—–-]\s*(\d{2})\.(\d{2})\.(\d{4})/) ||
+    t.match(/(\d{2})\.(\d{2})(?:\.(\d{4}))?\s*[—–-]\s*(\d{2})\.(\d{2})\.(\d{4})/);
+  if (!sm && !fallbackSeason) return null;
+  const known = sm ? null : wtSqbSeasonRange_(fallbackSeason);
+  const from = sm ? (sm[3] || sm[6]) + '-' + sm[2] + '-' + sm[1] : new Date(known.from).toISOString().slice(0, 10);
+  const to = sm ? sm[6] + '-' + sm[5] + '-' + sm[4] : new Date(known.to - 86400000).toISOString().slice(0, 10);
+  const year = Number(from.slice(0, 4)), month = Number(from.slice(5, 7));
   const iso = function (d, m) { return (Number(m) < month ? year + 1 : year) + '-' + m + '-' + d; };
-  const re = /(?:\d+\s*[- ]?\s*неделя|До конца сезона)[^\n(]*?[мm][аa][хx][^\n(\d]*?(\d+(?:[.,]\d+)?)\s*\((\d{2})\.(\d{2})\s*[—–-]\s*(\d{2})\.(\d{2})\)/gi;
+  // Подпись недели не проверяется: языки и форматы разные, а от лишних строк защищает непрерывность дат.
+  const re = /[мm][аa][хx][^\n(\d]*(\d+(?:[.,]\d+)?)[*\s]*\((\d{2})\.(\d{2})\s*[—–-]\s*(\d{2})\.(\d{2})\)/gi;
   const weeks = []; let m;
   while ((m = re.exec(t))) weeks.push({ from: iso(m[2], m[3]), to: iso(m[4], m[5]), br: m[1].replace(',', '.') });
   const season = year + 'S' + (Math.floor((month - 1) / 2) + 1);
@@ -46,9 +53,12 @@ function wtSqbScheduleRead_(now, seed, wantedSeason) {
   try { state = JSON.parse(props.getProperty('WT_SQB_BR_CACHE') || '{}'); } catch (e) { state = {}; }
   state.schedules = state.schedules || {}; state.tries = state.tries || {};
   if (seed && seed.season && seed.weeks && !state.schedules[seed.season]) state.schedules[seed.season] = seed;
+  // Введённое админом главнее форума: тот закрывается, и устаревшая тема не должна вернуть старое.
+  const manual = wtSqbScheduleManual_(props);
+  Object.keys(manual).forEach(function (k) { state.schedules[k] = manual[k]; });
   const target = wtSqbScheduleTarget_(now), have = state.schedules[target], ms = now.getTime();
   const interval = (have ? CONFIG.SQB_BR_REFRESH_HOURS : CONFIG.SQB_BR_RETRY_HOURS) * 3600000;
-  if (!state.tries[target] || ms - state.tries[target] >= interval) {
+  if (!manual[target] && (!state.tries[target] || ms - state.tries[target] >= interval)) {
     state.tries[target] = ms;
     const urls = ['https://forum.warthunder.ru/t/2509.json',
       'https://forum.warthunder.ru/t/raspisanie-polkovyh-boyov-rotacziya-br-vnutri-sezonov/2509'];
@@ -71,6 +81,56 @@ function wtSqbScheduleRead_(now, seed, wantedSeason) {
   return state.schedules[wantedSeason || wtSqbSeasonId_(now)] || null;
 }
 
+// Отдельное свойство, а не WT_SQB_BR_CACHE: тик переписывает кэш целиком и затёр бы ввод из меню.
+function wtSqbScheduleManual_(props) {
+  try { return JSON.parse(props.getProperty('WT_SQB_BR_MANUAL') || '{}') || {}; } catch (e) { return {}; }
+}
+
+/** Ввод расписания БР вставкой текста: новый сезон можно ввести заранее. */
+function sqbScheduleDialog() {
+  const ui = SpreadsheetApp.getUi(), title = '📅 Расписание БР', now = new Date();
+  const target = wtSqbScheduleTarget_(now), next = wtSqbSeasonId_(new Date(wtSqbSeasonRange_(target).to));
+  const a = ui.prompt(title, 'Вставьте текст расписания целиком, русский или английский. Подходят сезоны ' +
+    target + ' и ' + next + '.\nСтрока недели: «1 неделя мах БР 14.7 (01.11 — 08.11)».', ui.ButtonSet.OK_CANCEL);
+  if (a.getSelectedButton() !== ui.Button.OK) return;
+  const text = a.getResponseText();
+  const s = [target, next].map(function (season) {
+    const p = wtSqbScheduleParse_(text, season);
+    return p && p.season === season ? p : null;
+  }).filter(Boolean)[0];
+  if (!s) {
+    ui.alert(title, 'Не разобрал, ничего не сохранено. Недели должны идти подряд, без пропусков, от первого до последнего дня сезона ' +
+      target + ' или ' + next + ', у каждой — «мах БР» и даты в скобках.', ui.ButtonSet.OK);
+    return;
+  }
+  const day = function (d) { return d.slice(8, 10) + '.' + d.slice(5, 7); };
+  const list = s.weeks.map(function (w, i) { return (i + 1) + '. БР ' + w.br + ' (' + day(w.from) + ' — ' + day(w.to) + ')'; });
+  const ok = ui.alert(title, 'Сезон ' + s.season + ', ' + day(s.from) + ' — ' + day(s.to) + '.' + s.to.slice(0, 4) + '\n\n' +
+    list.join('\n') + '\n\nСохранить? Прежнее расписание этого сезона будет заменено.', ui.ButtonSet.YES_NO);
+  if (ok !== ui.Button.YES) return;
+  const props = PropertiesService.getScriptProperties(), manual = wtSqbScheduleManual_(props);
+  manual[s.season] = s;
+  Object.keys(manual).sort().slice(0, -3).forEach(function (k) { delete manual[k]; });
+  props.setProperty('WT_SQB_BR_MANUAL', JSON.stringify(manual));
+  log_('полковые: расписание БР ' + s.season + ' введено вручную');
+  ui.alert(title, s.season === target
+    ? 'Сохранено. Отчёты и пост в Discord обновятся при ближайшей проверке, до 30 минут.'
+    : 'Сохранено. Начнёт действовать в первый день сезона, ' + day(s.from) + '.', ui.ButtonSet.OK);
+}
+
+// Запас после начала сезона даёт форуму обновиться: 01.11.2026 тему правили через 43 минуты.
+function wtSqbScheduleRemind_(schedule, notify, target, now) {
+  if (schedule || !notify || now.getTime() < wtSqbSeasonRange_(target).from + CONFIG.SQB_BR_REMIND_HOURS * 3600000) return;
+  const props = PropertiesService.getScriptProperties();
+  if (props.getProperty('WT_SQB_BR_REMINDED') === target) return;
+  const r = notify('📅 Расписания БР полковых на сезон ' + target + ' всё ещё нет: на форуме оно не появилось.\n' +
+    'Скопируйте его из Discord War Thunder и вставьте в таблице: **🎮 WT Tracker → 🧰 Обслуживание → 📅 Расписание БР…**\n' +
+    'Без него не будет поста с расписанием и БР недели в отчётах.');
+  // Без вебхука повторять нечего; остальные сбои — на следующем тике.
+  if (r && (r.ok || r.fatal)) props.setProperty('WT_SQB_BR_REMINDED', target);
+  log_('полковые: напоминание о расписании ' + target + ' — ' + (r && r.ok ? 'отправлено' : (r && r.reason) || 'не отправлено'));
+}
+
 // Выбор отправителя через описание модуля не создаёт обратной зависимости «Полковых» от разбора.
 function wtSqbScheduleTick_(ss, now) {
   const modules = wtModules_(), providers = modules.filter(function (m) { return m.seasonSchedule && (!m.seasonSchedule.enabled || m.seasonSchedule.enabled()); });
@@ -86,7 +146,10 @@ function wtSqbScheduleTick_(ss, now) {
     }
   });
   const target = wtSqbScheduleTarget_(now), discord = modules.filter(function (m) { return m.postSeasonSchedule; })[0];
-  if (discord) discord.postSeasonSchedule(wtSqbScheduleRead_(now, null, target), provider.hook(), now);
+  if (!discord) return;
+  const schedule = wtSqbScheduleRead_(now, null, target);
+  discord.postSeasonSchedule(schedule, provider.hook(), now);
+  wtSqbScheduleRemind_(schedule, discord.notifyAdmins, target, now);
 }
 
 function wtSqbScheduleWeek_(schedule, dateKey, seasonMorning) {

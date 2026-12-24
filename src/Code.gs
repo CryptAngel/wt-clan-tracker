@@ -422,6 +422,9 @@ function initDetailLayout_(sheet) {
 //   configActions(withLock) — галочки блока «Действия» в Config
 //   systemSheets           — служебные листы: прячутся (hideIfSystem_, tidySheets)
 //   propPrefixes           — префиксы его Script Properties, для справки
+//   seasonSchedule         — чтение и запись расписания БР полковых
+//   postSeasonSchedule, notifyAdmins(text) — отправка расписания и сообщения
+//                            админам (их даёт Discord)
 //   onSnapshot(ss)         — после записи снимка клана
 //   onRename(ss, old, new) — переименование игрока. Зовётся и у выключенного
 //                            модуля: иначе его листы разойдутся с остальными.
@@ -677,6 +680,7 @@ function onOpen() {
 
   const svc = ui.createMenu('🧰 Обслуживание');
   if (typeof maintenanceMenuItems_ === 'function') maintenanceMenuItems_(svc, diag);
+  if (modules.some(function (m) { return m.seasonSchedule; })) svc.addSeparator().addItem('📅 Расписание БР…', 'sqbScheduleDialog');
   svc.addSeparator()
     .addItem('🙈 Листы и Config: прибраться', 'tidySheets')
     .addItem('👁 Листы: показать все',        'showAllSheets')

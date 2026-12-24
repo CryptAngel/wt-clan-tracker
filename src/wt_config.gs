@@ -1,6 +1,6 @@
 // Версия и настройки кода; переопределения — в ⚙️ Config, секреты — в wt_secrets.gs.
 // Растёт при изменении ядра — вместе с git-тегом и записью в CHANGELOG.md.
-const VERSION = '4.2.25';
+const VERSION = '4.2.26';
 
 const CONFIG = {
   // Только ручные настройки. Состояние могут одновременно менять
@@ -22,6 +22,7 @@ const CONFIG = {
   SQB_SEASON_START_HOUR_UTC: 14,
   SQB_BR_RETRY_HOURS: 1,
   SQB_BR_REFRESH_HOURS: 24,
+  SQB_BR_REMIND_HOURS: 4,
   // CLAN_URL, CYCLE_ANCHOR, GOAL_TARGET — умолчания: живые значения в листе
   // ⚙️ Config (clan_url, cycle_anchor, goal_target), отсюда — если там пусто.
   CLAN_URL:        'https://warthunder.com/en/community/claninfo/Fourteen%20Flames',
