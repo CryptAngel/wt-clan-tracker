@@ -1,6 +1,6 @@
 // Полковые бои: сбор, рейтинги, витрина и отчёты.
 // Устройство — docs/knowledge.md §13; модуль работает без разбора реплеев.
-const SQUADRON_VERSION = '4.13.4';
+const SQUADRON_VERSION = '4.13.5';
 
 // Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
 // по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
@@ -1572,16 +1572,15 @@ function sqbRebuildAnalytics_(ss) {
   // рейтинги окна из обычных снимков.
   const wr = sqbWindowRatings_(ss, season, Object.keys(days));
 
+  const saldos = {}, uidOf = sqbUidLookup_(ss);
+  const saldo = function (key) { return key in saldos ? saldos[key] : (saldos[key] = sqbSaldo_(wr[key], uidOf)); };
   const playersDelta = function (key, nick) {
-    const w = wr[key];
-    if (!w || !w.pre || !w.post) return null;
-    if (nick) return (w.pre[nick] !== undefined && w.post[nick] !== undefined) ? w.post[nick] - w.pre[nick] : null;
-    let s = 0;
-    Object.keys(w.post).forEach(function (n) { if (w.pre[n] !== undefined) s += w.post[n] - w.pre[n]; });
-    return s;
+    const sal = saldo(key);
+    if (!sal) return null;
+    return nick ? (sal.both[nick] ? sal.moves[nick] || 0 : null) : sqbMovesSum_(sal);
   };
   // Δ полка — только игра: уход игрока с рейтингом показывается отдельно.
-  const clanDelta = function (key) { return sqbClanGameDelta_(wr[key]); };
+  const clanDelta = function (key) { const sal = saldo(key); return sal ? sal.clanGame : null; };
   const num = function (v) { return v === null || v === undefined ? '—' : v; };
   const min1 = function (sec, n) { return n ? Math.round(sec / n / 6) / 10 : '—'; };
 
@@ -1619,7 +1618,7 @@ function sqbRebuildAnalytics_(ss) {
         (lastKey ? 'за вечер ' + Object.keys(days[lastKey].who).length + ' · ' : '') +
           'ср. бой ' + String(min1(totalDur, battles.length)).replace('.', ',') + ' мин', '',
         lastClanD === null ? '' : 'за вечер ' + sqbSigned_(lastClanD) +
-          (lastKey && sqbDepartures_(wr[lastKey]).goneSum ? ' · уход −' + sqbDepartures_(wr[lastKey]).goneSum : ''),
+          (lastKey && saldo(lastKey) && saldo(lastKey).goneCost ? ' · уход −' + saldo(lastKey).goneCost : ''),
         week ? dm(week.from) + '–' + dm(week.to) + (week.next ? ' · с ' + dm(week.next.from) + ' — ' + week.next.br : '')
              : (sched ? 'расписание БР не обновлено' : 'расписание БР не получено'), ''], 'cardSub');
   push(['Собирается заново после скана. Данные — ⚔️SqB (бои), ⚔️SqB Ratings (рейтинги до и после окна), ' +
@@ -1639,8 +1638,8 @@ function sqbRebuildAnalytics_(ss) {
     const vs = sqbColored_(Object.keys(d.vs).sort(function (a, b) { return d.vs[b] - d.vs[a] || (a < b ? -1 : 1); })
       .map(function (e) { return { mark: e === '?' ? null : e, rest: (e === '?' ? '?' : '') + '×' + d.vs[e] }; }), ', ');
     const who = sqbWhoByCount_(d.who);
-    const dep = sqbDepartures_(wr[k]);
-    if (dep.gone.length) {
+    const dep = saldo(k);
+    if (dep && dep.gone.length) {
       const tail = ' · ушли: ' + dep.gone.map(function (g) { return g.nick + ' −' + g.r; }).join(', ');
       who.runs.push([who.text.length, who.text.length + tail.length, SQB_COLOR_GONE]);
       who.text += tail;
@@ -1894,30 +1893,86 @@ function sqbOurRatings_(w, d) {
   return out;
 }
 
-// Кто ушёл из полка (или пришёл) с рейтингом между снимками до и после
-// окна. Рейтинг полка — сумма личных, поэтому уход вычитает рейтинг
-// ушедшего целиком, и Δ полка без этой поправки смешивает игру с
-// составом. Только по строкам ⚔️SqB Ratings: снимок из Snapshots после
-// чистки может быть неполным, и там «пропал» значило бы «строку сжали».
-function sqbDepartures_(w) {
-  const out = { gone: [], goneSum: 0, cameSum: 0, ok: false };
-  if (!w || !w.pre || !w.post || w.preFrom || w.postFrom) return out;
-  out.ok = true;
-  Object.keys(w.pre).forEach(function (n) {
-    if (w.pre[n] > 0 && w.post[n] === undefined) { out.gone.push({ nick: n, r: w.pre[n] }); out.goneSum += w.pre[n]; }
-  });
-  Object.keys(w.post).forEach(function (n) {
-    if (w.post[n] > 0 && w.pre[n] === undefined) out.cameSum += w.post[n];
-  });
-  out.gone.sort(function (a, b) { return b.r - a.r; });
+// Рейтинг полка по формуле игры: 20 лучших целиком, остальные / 20.
+function sqbClanFormula_(ratings) {
+  return ratings.slice().sort(function (a, b) { return b - a; })
+    .reduce(function (sum, r, i) { return sum + (i < 20 ? r : r / 20); }, 0);
+}
+
+// uid ника для сальдо: ростер, UID_MAP, Alumni. Листы читаются только по
+// вызову: он нужен лишь в вечер, когда кто-то и ушёл, и пришёл. null —
+// неизвестен или неоднозначен.
+function sqbUidLookup_(ss) {
+  let names = null;
+  return function (nick) {
+    if (!names) {
+      names = {};
+      const add = function (n, uid) { if (n && Number(uid) > 0) (names[n] = names[n] || {})[String(uid)] = true; };
+      const known = getUidMap_(), roster = sqbRoster_(ss).uidByNick;
+      Object.keys(roster).forEach(function (n) { add(n, roster[n]); });
+      Object.keys(known).forEach(function (n) { add(n, known[n]); });
+      const al = ss.getSheetByName(SHEETS.ALUMNI);
+      if (al && al.getLastRow() > 1) al.getRange(2, 1, al.getLastRow() - 1, 2).getValues().forEach(function (r) { add(r[0], r[1]); });
+    }
+    const ids = Object.keys(names[nick] || {});
+    return ids.length === 1 ? ids[0] : null;
+  };
+}
+
+// Сальдо вечера по рейтингам окна: moves — ±у игроков, both — изменение за
+// вечер известно; ушедшие, пришедшие и игра полка — только по строкам
+// ⚔️SqB Ratings: снимок из Snapshots после чистки может быть неполным, и там
+// «пропал» значило бы «строку сжали». null — нет «до» или «после».
+//
+// Пришедший вступает с нулём: его рейтинг к концу вечера заработан в наших
+// боях. Ушедший стоит полку не весь личный рейтинг: его место в двадцатке
+// занимает следующий, а из хвоста пропадает 1/20 (goneCost).
+//
+// Смена ника выглядит как «ушёл + пришёл» и дала бы полку фантомную игру,
+// поэтому такие пары сверяются по uid. Чей uid неизвестен, про того не
+// угадываем: игры полка за вечер нет (—), а спорный пришедший в ± не входит.
+function sqbSaldo_(w, uidOf) {
+  if (!w || !w.pre || !w.post) return null;
+  const out = { moves: {}, both: {}, gone: [], goneCost: 0, clanGame: null };
+  const move = function (n, from) {
+    out.both[n] = true;
+    if (w.post[n] !== from) out.moves[n] = w.post[n] - from;
+  };
+  Object.keys(w.post).forEach(function (n) { if (w.pre[n] !== undefined) move(n, w.pre[n]); });
+  let unsure = false;
+  if (!w.preFrom && !w.postFrom) {
+    let gone = Object.keys(w.pre).filter(function (n) { return w.pre[n] > 0 && w.post[n] === undefined; });
+    const came = Object.keys(w.post).filter(function (n) { return w.pre[n] === undefined; });
+    const uid = {};
+    if (gone.length && came.some(function (n) { return w.post[n] > 0; })) {
+      gone.forEach(function (n) { uid['-' + n] = uidOf(n); });
+      came.forEach(function (n) { uid['+' + n] = uidOf(n); });
+    }
+    // Сначала все найденные пары: иначе уже опознанный старый ник сделал бы
+    // спорным другого пришедшего.
+    const fresh = came.filter(function (n) {
+      const id = uid['+' + n], old = id && gone.filter(function (g) { return uid['-' + g] === id; })[0];
+      if (!old) return true;
+      move(n, w.pre[old]);
+      gone = gone.filter(function (g) { return g !== old; });
+      return false;
+    });
+    const known = gone.every(function (g) { return uid['-' + g]; });
+    fresh.forEach(function (n) {
+      if (!(w.post[n] > 0) || !gone.length || (uid['+' + n] && known)) move(n, 0);
+      else unsure = true;
+    });
+    out.gone = gone.map(function (n) { return { nick: n, r: w.pre[n] }; }).sort(function (a, b) { return b.r - a.r; });
+    const post = Object.keys(w.post).map(function (n) { return w.post[n]; });
+    if (!unsure) out.goneCost = Math.round(sqbClanFormula_(post.concat(gone.map(function (n) { return w.pre[n]; }))) - sqbClanFormula_(post));
+  }
+  if (w.clanPre != null && w.clanPost != null && !unsure) out.clanGame = w.clanPost - w.clanPre + out.goneCost;
   return out;
 }
 
-// Изменение рейтинга полка за счёт игры: полное минус приход и уход.
-function sqbClanGameDelta_(w) {
-  if (!w || w.clanPre === null || w.clanPre === undefined || w.clanPost === null || w.clanPost === undefined) return null;
-  const dep = sqbDepartures_(w);
-  return w.clanPost - w.clanPre + (dep.ok ? dep.goneSum - dep.cameSum : 0);
+// Сумма ± игроков за вечер.
+function sqbMovesSum_(sal) {
+  return Object.keys(sal.moves).reduce(function (sum, n) { return sum + sal.moves[n]; }, 0);
 }
 
 // Медиана и разброс, а не среднее: восьмёрка с новичком и звездой даёт
@@ -2090,18 +2145,14 @@ function sqbDayData_(ss, dayKey) {
   const wk = (sched && sched.season === season) ? sqbBrWeek_(sched, String(dayKey).split('|')[0]) : null;
   d.br = wk ? wk.br : null;
   d.clanPost = w && w.clanPost !== undefined ? w.clanPost : null;
-  d.clanDelta = sqbClanGameDelta_(w);   // только игра — уход отдельно
-  d.gone = sqbDepartures_(w).gone;
+  const sal = sqbSaldo_(w, sqbUidLookup_(ss));
+  d.clanDelta = sal ? sal.clanGame : null;   // только игра — уход отдельно
+  d.gone = sal ? sal.gone : [];
+  d.goneCost = sal ? sal.goneCost : 0;
   const ours = sqbOurRatings_(w, d);
   d.strength = (ours.length || d.enemyRatings.length)
     ? sqbStrength_(ours) + ' · ' + sqbStrength_(d.enemyRatings) : '';
-  d.moves = null;
-  if (w && w.pre && w.post) {
-    d.moves = {};
-    Object.keys(w.post).forEach(function (n) {
-      if (w.pre[n] !== undefined && w.post[n] !== w.pre[n]) d.moves[n] = w.post[n] - w.pre[n];
-    });
-  }
+  d.moves = sal ? sal.moves : null;
   return d;
 }
 
@@ -2138,9 +2189,8 @@ function sqbDailyEmbed_(d, footer) {
   inl('Ср. бой', String(Math.round(d.dur / d.n / 6) / 10).replace('.', ',') + ' мин');
   inl('Играли', Object.keys(d.who).length);
   if (d.clanPost !== null) {
-    const goneSum = (d.gone || []).reduce(function (s, g) { return s + g.r; }, 0);
     inl('Рейтинг полка', d.clanPost + (d.clanDelta !== null
-      ? ' (игра ' + sqbSigned_(d.clanDelta) + (goneSum ? ' · ушли −' + goneSum : '') + ')' : ''));
+      ? ' (игра ' + sqbSigned_(d.clanDelta) + (d.goneCost ? ' · ушли −' + d.goneCost : '') + ')' : ''));
   }
   if (d.strength) inl('Сила: мы · они', d.strength);
   if (d.moves) {
@@ -2279,13 +2329,14 @@ function sqbSeasonLines_(ss, season) {
     e.n++;
   });
   const wr = sqbWindowRatings_(ss, season, Object.keys(days));
+  const uidOf = sqbUidLookup_(ss);
   let finalR = null, best = null;
   Object.keys(wr).sort(function (a, b) { return sqbDayEndMs_(a) - sqbDayEndMs_(b); }).forEach(function (k) {
     const w = wr[k];
     if (w.post) finalR = w.post;
-    if (w.pre && w.post) {
-      let s = 0;
-      Object.keys(w.post).forEach(function (n) { if (w.pre[n] !== undefined) s += w.post[n] - w.pre[n]; });
+    const sal = sqbSaldo_(w, uidOf);
+    if (sal) {
+      const s = sqbMovesSum_(sal);
       if (!best || s > best.s) best = { k: k, s: s };
     }
   });

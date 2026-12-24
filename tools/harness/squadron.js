@@ -145,6 +145,59 @@ check(dr.def === 'TRUE', 'строка sqb_daily_report появляется с�
 check(dr.off && dr.postedOff === '2026-10-01|evening' && dr.on && JSON.stringify(dr.sent) === '["2026-10-02|evening"]',
       'выключен — день отмечен и не отправлен; включили — уходит только новый: ' + JSON.stringify(dr));
 
+console.log('\n== сальдо вечера: уход, приход, смена ника');
+// Рейтинг полка в тестах считается по формуле: 20 лучших + остальные / 20.
+const sal = JSON.parse(run(`(function () {
+  const base = {}; for (let i = 0; i < 25; i++) base['P' + i] = 1000 - i * 20;
+  const uids = { P0: '1', P24: '25', New: '900', Renamed: '1' };
+  const mk = function (edit, extra) {
+    const post = Object.assign({}, base); edit(post);
+    const sum = function (m) { return Math.round(sqbClanFormula_(Object.keys(m).map(function (n) { return m[n]; }))); };
+    const w = Object.assign({ pre: base, post: post, clanPre: sum(base), clanPost: sum(post) }, extra);
+    const r = sqbSaldo_(w, function (n) { return uids[n] || null; });
+    return { moves: r.moves, gone: r.gone.map(function (g) { return g.nick + ':' + g.r; }).join(), cost: r.goneCost, game: r.clanGame, full: w.clanPost - w.clanPre };
+  };
+  return JSON.stringify({
+    top: mk(function (m) { delete m.P0; }),
+    tail: mk(function (m) { delete m.P24; }),
+    came: mk(function (m) { m.New = 310; }),
+    rename: mk(function (m) { delete m.P0; m.Renamed = 1030; }),
+    both: mk(function (m) { delete m.P24; m.New = 310; }),
+    unknown: mk(function (m) { delete m.P0; m.Who = 310; m.P1 += 10; }),
+    partial: mk(function (m) { delete m.P0; m.New = 310; }, { postFrom: new Date() }),
+    none: sqbSaldo_({ pre: base }, null),
+  });
+})()`));
+const J = JSON.stringify;
+check(sal.top.cost === 430 && sal.top.game === 0 && sal.top.gone === 'P0:1000', 'ушёл первый без боёв: цена 430, а не 1000; игра 0: ' + J(sal.top));
+check(sal.tail.cost === 26 && sal.tail.game === 0, 'ушёл из хвоста: цена 1/20: ' + J(sal.tail));
+check(J(sal.came.moves) === '{"New":310}' && sal.came.game === sal.came.full && sal.came.game > 0, 'пришедший 0→310: в ± и в игре полка: ' + J(sal.came));
+check(J(sal.rename.moves) === '{"Renamed":30}' && sal.rename.gone === '' && sal.rename.game === 30, 'смена ника по uid: ±30, без ухода: ' + J(sal.rename));
+check(sal.both.moves.New === 310 && sal.both.gone === 'P24:520' && sal.both.game - sal.both.cost === sal.both.full, 'ушёл один, пришёл другой: ' + J(sal.both));
+check(sal.unknown.game === null && J(sal.unknown.moves) === '{"P1":10}' && sal.unknown.gone === 'P0:1000', 'uid неизвестен — игры полка нет, спорный не в ±: ' + J(sal.unknown));
+check(sal.partial.gone === '' && J(sal.partial.moves) === '{}' && sal.partial.game === sal.partial.full, 'неполный снимок — без ушедших и пришедших: ' + J(sal.partial));
+check(sal.none === null, 'нет снимка «после» — сальдо нет');
+
+// Настоящие листы: день целиком через отчёт и витрину.
+const day = JSON.parse(run(`(function () {
+  const ss = T.ss, key = T.row('s1').day_utc || '', wr = {}, keep = [sqbSeasonBattles_, sqbWindowRatings_];
+  const b = keep[0](ss, seasonId_(new Date()))[0];
+  const pre = { A1: 500, A2: 400, Left: 300 }, post = { A1: 520, A2: 400 };
+  sqbSeasonBattles_ = function () { return [Object.assign({}, b, { day: { key: '2026-10-02|evening', label: 'd' } })]; };
+  sqbWindowRatings_ = function () { return { '2026-10-02|evening': { pre: pre, post: post, clanPre: 1200, clanPost: 920 } }; };
+  try {
+    const d = sqbDayData_(ss, '2026-10-02|evening');
+    const f = sqbDailyEmbed_(d, '').fields;
+    sqbRebuildAnalytics_(ss);
+    const text = ss.getSheetByName(SQB.ANALYTICS).getDataRange().getValues().map(function (r) { return r.join('|'); }).join('\\n');
+    return JSON.stringify({ clan: f.filter(function (x) { return x.name === 'Рейтинг полка'; })[0].value,
+      gone: f.some(function (x) { return /Ушли из полка/.test(x.name) && /Left/.test(x.value); }),
+      card: /за вечер \\+20 · уход −300/.test(text), tail: /ушли: Left −300/.test(text) });
+  } finally { sqbSeasonBattles_ = keep[0]; sqbWindowRatings_ = keep[1]; }
+})()`));
+check(day.clan === '920 (игра +20 · ушли −300)' && day.gone, 'отчёт дня: ' + J(day));
+check(day.card && day.tail, 'витрина: игра и уход в карточке, ушедший в хвосте дня');
+
 const bad = p.gas.state.logs.filter(l => /is not defined|ReferenceError|TypeError/.test(l));
 check(!bad.length, 'журнал без ошибок ' + bad.join(' | '));
 if (process.env.DUMP) console.log(p.gas.state.logs.join('\n'));
