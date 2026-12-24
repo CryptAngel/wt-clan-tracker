@@ -298,7 +298,7 @@ console.log('\n== discordHookSend_: свойство или адрес, прав
   let answer = () => ({ code: 200, text: '{"id":"55"}' });
   const fetch0 = p.ctx.UrlFetchApp;
   p.ctx.UrlFetchApp = { fetch(url, o) {
-    calls.push({ url, method: o.method, multi: typeof o.payload === 'object',
+    calls.push({ url, method: o.method, multi: typeof o.payload === 'object', keys: Object.keys(o.payload), names: typeof o.payload === 'object' ? Object.keys(o.payload).filter(k => /^files/.test(k)).map(k => o.payload[k].name) : [],
                  body: JSON.parse(typeof o.payload === 'object' ? o.payload.payload_json : o.payload) });
     const a = answer(); return { getResponseCode: () => a.code, getContentText: () => a.text };
   } };
@@ -309,6 +309,11 @@ console.log('\n== discordHookSend_: свойство или адрес, прав
   const b = send('https://discord.test/direct', { msgId: '77' });
   const c = send('HOOK_T', { file: { name: 'f.md', text: '# x', type: 'text/markdown' } });
   const d = send('NO_SUCH_HOOK');
+  const many = JSON.parse(vm.runInContext(`(function () {
+    const blob = () => ({ name: 'raw', setName(n) { this.name = n; return this; } });
+    return JSON.stringify(discordHookSend_('HOOK_T', { content: 'x' }, { files: [{ name: 'a.png', blob: blob() }, { name: 'b.webp', blob: blob() }] }));
+  })()`, p.ctx));
+  const f = calls.pop();
   answer = () => ({ code: 429, text: 'error code: 1015' });
   const e = send('HOOK_T');
   p.ctx.UrlFetchApp = fetch0;
@@ -316,8 +321,23 @@ console.log('\n== discordHookSend_: свойство или адрес, прав
         JSON.stringify(calls[0].body.allowed_mentions) === '{"parse":[]}', 'по имени свойства — новое сообщение, без пингов');
   check(b.ok && calls[1].url === 'https://discord.test/direct/messages/77' && calls[1].method === 'patch', 'по адресу — правка сообщения');
   check(c.ok && calls[2].multi && calls[2].body.attachments[0].filename === 'f.md', 'файл — multipart с вложением');
+  check(many.ok && f.keys.join() === 'payload_json,files[0],files[1]' && f.names.join() === 'a.png,b.webp' &&
+        JSON.stringify(f.body.attachments) === '[{"id":0,"filename":"a.png"},{"id":1,"filename":"b.webp"}]' &&
+        JSON.stringify(f.body.allowed_mentions) === '{"parse":[]}', 'несколько картинок — каждая своим вложением, без пингов');
   check(!d.ok && d.fatal && /нет NO_SUCH_HOOK/.test(d.reason), 'нет свойства — отказ без запроса');
   check(!e.ok && e.retry && calls.length === 4, '1015 — retry сразу, без повторов в этом выполнении');
+}
+
+console.log('\n== адрес вебхука не выходит наружу при сетевой ошибке');
+{
+  const vm = require('vm'), fetch0 = p.ctx.UrlFetchApp, from = p.gas.state.logs.length, secret = 'S'.repeat(40);
+  vm.runInContext(`PropertiesService.getScriptProperties().setProperty('HOOK_S', 'https://discord.com/api/webhooks/123456/${secret}')`, p.ctx);
+  p.ctx.UrlFetchApp = { fetch(url) { throw new Error('Address unavailable: ' + url); } };
+  const out = ["discordHookSend_('HOOK_S', { content: 'x' })", "discordWebhookSendPayload_({ content: 'x' }, 'HOOK_S')", "discordWebhookEdit_('5', { content: 'x' }, 'HOOK_S')",
+    `{ text: discordErrorText_(new Error('Address unavailable: https://api.scraperapi.com/?api_key=${secret}&url=x')) }`].map(c => vm.runInContext(`(function (r) { return String(r.reason || r.text); })(${c})`, p.ctx));
+  p.ctx.UrlFetchApp = fetch0;
+  const all = out.concat(p.gas.state.logs.slice(from)).join('\n');
+  check(!all.includes(secret) && out.every(x => /Address unavailable/.test(x)), 'ни в ответе, ни в журнале: ' + out.join(' | '));
 }
 
 const bad = p.gas.state.logs.filter(l => /is not defined|ReferenceError|TypeError/.test(l));

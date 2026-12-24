@@ -1,6 +1,6 @@
 // Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
 // Настройки доступа и публикаций — docs/discord.md.
-const DISCORD_VERSION = '4.2.9';
+const DISCORD_VERSION = '4.2.10';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -1273,6 +1273,10 @@ function discordWebhookPost_(content) {
   return discordWebhookSendPayload_({ content: content });
 }
 
+// Сетевая ошибка Google приводит адрес целиком, а в нём — ключ к каналу
+// (вебхук) или к прокси: в журнал и в окна они попадать не должны.
+function discordErrorText_(e) { return String(e).replace(/(\/webhooks\/)\d+\/[^\s\/?"')]+/g, '$1…').replace(/(api_key=)[^\s&"')]+/g, '$1…'); }
+
 // Тело целиком — для карточек (embeds). allowed_mentions добавляется
 // всегда: parse [] — упоминания кликабельны, но никого не пингуют.
 function discordWebhookSendPayload_(body, hookKey) {
@@ -1290,7 +1294,7 @@ function discordWebhookSendPayload_(body, hookKey) {
       const resp = UrlFetchApp.fetch(url + '?wait=true', opts);
       code = resp.getResponseCode();
       text = resp.getContentText();
-    } catch (e) { code = 0; text = String(e); }
+    } catch (e) { code = 0; text = discordErrorText_(e); }
     if (code >= 200 && code < 300) {
       // ?wait=true заставляет Discord вернуть само сообщение — его id
       // нужен, чтобы потом переписать отчёт на месте.
@@ -1321,13 +1325,14 @@ function discordWebhookEdit_(messageId, body, hookKey) {
     log_('discord: правка сообщения HTTP ' + code + ' ' + resp.getContentText().slice(0, 150));
     return { ok: false, reason: 'правка HTTP ' + code };
   } catch (e) {
-    return { ok: false, reason: String(e) };
+    return { ok: false, reason: discordErrorText_(e) };
   }
 }
 
 // Общая отправка вебхуком для модулей: hook — имя свойства с адресом или сам
 // адрес https://. opts.msgId — переписать это сообщение; opts.file —
-// { name, text, type } вложением (multipart). allowed_mentions — как везде.
+// { name, text, type } вложением (multipart); opts.files — [{ name, blob }],
+// несколько вложений, в том числе картинки. allowed_mentions — как везде.
 // 1015 (Cloudflare закрыл общий адрес Google) в этом выполнении не лечится:
 // возвращается retry — повторить следующим запуском, с другого адреса.
 // Возвращает { ok, id, retry, reason }.
@@ -1339,11 +1344,13 @@ function discordHookSend_(hook, body, opts) {
   body.allowed_mentions = { parse: [] };
   const target = opts.msgId ? url + '/messages/' + opts.msgId : url + '?wait=true';
   const req = { method: opts.msgId ? 'patch' : 'post', muteHttpExceptions: true };
-  if (opts.file) {
-    body.attachments = [{ id: 0, filename: opts.file.name }];
+  const files = opts.files && opts.files.length ? opts.files
+    : opts.file ? [{ name: opts.file.name, blob: Utilities.newBlob(opts.file.text, opts.file.type || 'text/plain', opts.file.name) }] : [];
+  if (files.length) {
+    body.attachments = files.map(function (f, i) { return { id: i, filename: f.name }; });
     if (opts.msgId && body.content == null) body.content = '';   // правка: прежняя подпись иначе остаётся
-    req.payload = { payload_json: JSON.stringify(body),
-                    'files[0]': Utilities.newBlob(opts.file.text, opts.file.type || 'text/plain', opts.file.name) };
+    req.payload = { payload_json: JSON.stringify(body) };
+    files.forEach(function (f, i) { req.payload['files[' + i + ']'] = f.blob.setName(f.name); });
   } else {
     req.contentType = 'application/json';
     req.payload = JSON.stringify(body);
@@ -1353,7 +1360,7 @@ function discordHookSend_(hook, body, opts) {
     try {
       const resp = UrlFetchApp.fetch(target, req);
       code = resp.getResponseCode(); text = resp.getContentText();
-    } catch (e) { code = 0; text = String(e); }
+    } catch (e) { code = 0; text = discordErrorText_(e); }
     if (code >= 200 && code < 300) {
       const m = discordTryJson_(text);
       return { ok: true, id: (m && m.id) ? String(m.id) : (opts.msgId || '') };
@@ -1692,7 +1699,7 @@ function discordApiViaProxy_(token, path, key) {
 
   let resp;
   try { resp = UrlFetchApp.fetch(url, opts); }
-  catch (e) { return { code: 0, json: null, text: String(e), key: key, fromTarget: false }; }
+  catch (e) { return { code: 0, json: null, text: discordErrorText_(e), key: key, fromTarget: false }; }
 
   const proxyCode = resp.getResponseCode();
   const raw       = resp.getContentText();
