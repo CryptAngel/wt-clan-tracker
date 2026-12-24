@@ -260,7 +260,7 @@ function initReportLayout_(sheet) {
   sheet.setColumnWidth(9, 48);   // пр-3
   sheet.setColumnWidth(10, 48);  // пр-2
   sheet.setColumnWidth(11, 48);  // пр-1
-  sheet.setColumnWidth(12, 65);  // K.эфф
+  sheet.setColumnWidth(12, 80);  // K.эфф — по подписи «🐣 молодые» над ней
   sheet.setColumnWidth(13, 155); // Бои — «🚜 132 (4|128|0)» не влезает в узкую
   sheet.setColumnWidth(14, 120); // Полковые — «8 / 512 (+47)»
   sheet.setColumnWidth(15, 95);  // Онлайн
@@ -268,12 +268,13 @@ function initReportLayout_(sheet) {
 }
 
 // ── Переключатели вида Report ────────────────────────────────────────────
-// Галочки в M2:P2 работают как радиогруппа: включение одной снимает
+// Галочки в L2:P2 работают как радиогруппа: включение одной снимает
 // остальные. Радиокнопок в Sheets нет — ближайшее, что есть, это чекбокс
 // с проверкой данных; исключительность даёт обработчик, а не ячейка.
 // Вид временный: см. applyReportView_.
 const REPORT_VIEW_ROW = 2;
 const REPORT_VIEWS = [
+  { key: 'young',     col: 12, label: '🐣 молодые' },  // меньше всего циклов в полку
   { key: 'sqb',       col: 13, label: '⚔️ только полковые' },
   { key: 'noprivate', col: 14, label: '🎖️ Старший состав' },  // все, кроме рядовых
   { key: 'online',    col: 15, label: '🕓 по Онлайн' },
@@ -290,6 +291,48 @@ function reportDataRange_(sheet) {
   let n = 0;
   while (n < col.length && typeof col[n][0] === 'number') n++;
   return { first: first, count: n };
+}
+
+// Места строк в виде «молодые»: 1 — сверху. «Цикл.» — текст «11 (30)», и
+// сортировка самой колонки поставила бы 11 раньше 2.
+function reportYoungRanks_(data) {
+  const keys = data.map(function (row, i) {
+    const cyc = /^\s*(\d+)\s*\((\d+)\)\s*$/.exec(String(row[5]));
+    // Нераспознанное — вниз своей группы: Infinity у циклов, 0 у даты.
+    return { i: i, key: [
+      cyc ? +cyc[1] : Infinity,
+      cyc ? +cyc[2] : Infinity,
+      -(joinDateMs_(row[4]) || 0),
+      row[0],
+    ] };
+  });
+  keys.sort(function (a, b) {
+    for (let k = 0; k < a.key.length; k++) {
+      if (a.key[k] !== b.key[k]) return a.key[k] < b.key[k] ? -1 : 1;
+    }
+    return 0;
+  });
+  const ranks = [];
+  keys.forEach(function (x, place) { ranks[x.i] = [place + 1]; });
+  return ranks;
+}
+
+// range.sort умеет только по значениям колонок самого диапазона, а
+// перезапись строк из кода потеряла бы картинки, заметки и цвета. Поэтому
+// места пишутся в колонку справа от таблицы на время сортировки.
+function reportSortByRanks_(sheet, first, ranks) {
+  const col = 17;
+  if (sheet.getMaxColumns() < col) sheet.insertColumnsAfter(col - 1, 1);
+  const helper = sheet.getRange(first, col, ranks.length, 1);
+  try {
+    helper.setNumberFormat('0').setValues(ranks);
+    sheet.getRange(first, 1, ranks.length, col).sort({ column: col, ascending: true });
+    // Запись в лист отложенная: без flush ошибка сортировки всплыла бы уже
+    // после finally, вместе с несделанной очисткой.
+    SpreadsheetApp.flush();
+  } finally {
+    helper.clearContent();
+  }
 }
 
 // Применяет вид к уже записанной таблице: прячет строки или сортирует
@@ -312,6 +355,11 @@ function applyReportView_(sheet, mode) {
     const col = (mode === 'online') ? 15 : 1;
     sheet.getRange(r.first, 1, r.count, 16)
       .sort({ column: col, ascending: mode !== 'online' });
+    return r.count;
+  }
+
+  if (mode === 'young') {
+    reportSortByRanks_(sheet, r.first, reportYoungRanks_(data));
     return r.count;
   }
 
@@ -2114,9 +2162,14 @@ function rebuildReport_(ss, historyByNick) {
   // Шапки объединяются по ширине HDR, а не по букве: диапазоны 'A1:N1'
   // пережили добавление колонки и оставили её за краем заголовка.
   const bannerCols = HDR.length;
-  // Строки 1–2 обрезаны до колонки L: справа живут переключатели вида.
+  // Строки 1–2 обрезаны до колонки K: справа живут переключатели вида.
   // Строки 3–4 (прогресс и свежесть источников) остаются во всю ширину.
   const bannerNarrow = REPORT_VIEWS[0].col - 1;
+
+  // На листе прежних версий шапка объединена шире, до L: объединение
+  // переживает очистку, и переключатель в L2 остался бы под ним. Разбираем во
+  // всю ширину: часть объединённой области Sheets разобрать не даёт.
+  repSh.getRange(1, 1, 2, bannerCols).breakApart();
 
   repSh.getRange(1, 1, 1, bannerNarrow).merge()
     .setValue(clanTitle_(ss) + '  —  Activity Report')
@@ -2208,6 +2261,14 @@ function rebuildReport_(ss, historyByNick) {
     repSh.getRange(6, 5, rows.length, 1).setNumberFormat('@');  // Вступил
     repSh.getRange(6, 6, rows.length, 1).setNumberFormat('@');  // Цикл. — «11 (34)»
 
+    // Числовым колонкам формат тоже нужен ДО записи: clearFormats() не
+    // сбрасывает числовой формат, и на строках, где раньше стоял кик-лист,
+    // остаётся его '@'. Номер в такой ячейке прижимается влево и может стать
+    // текстом, а reportDataRange_ на первом нечисловом «#» обрывает таблицу.
+    // «Цикл.» — текст («11 (34)») и в числовой диапазон не входит.
+    repSh.getRange(6, 1, rows.length, 1).setNumberFormat('0').setHorizontalAlignment('right'); // #
+    repSh.getRange(6, 7, rows.length, 5).setNumberFormat('0');  // Total, Ср/ц, пр-3, пр-2, пр-1
+
     repSh.getRange(6, 1, rows.length, HDR.length).setValues(rows);
     // Формат ставится ПОСЛЕ clearFormats: initReportLayout_ отрабатывает в
     // начале пересборки, и очистка смыла бы выравнивание. Ширина колонки
@@ -2223,16 +2284,6 @@ function rebuildReport_(ss, historyByNick) {
         if (okRows.length) discordPaintIcons_(repSh, 3, okRows);
       } catch (e) { log_('rebuildReport_: значки Discord не нарисованы (' + e + ')'); }
     }
-
-    // Defensive: explicitly force plain-number format on all numeric columns.
-    // clearFormats() above should already prevent stale formatting (e.g. a
-    // leftover percent format) from surviving a rebuild, but this closes the
-    // loop in case a previous version's format ever slips through — cheap
-    // insurance against a "360" rendering as "36000%".
-    // «Цикл.» теперь текст («11 (34)») и в числовой диапазон не входит:
-    // формат '0' на нём показал бы пустоту вместо строки.
-    repSh.getRange(6, 7, rows.length, 4).setNumberFormat('0');  // Total, Ср/ц, пр-3, пр-2
-    repSh.getRange(6, 11, rows.length, 1).setNumberFormat('0'); // пр-1
 
     // Мнимые значения (PS_PENDING) — курсивом и серым: игрок отыграл цикл, но
     // очки ещё не проведены, потому что вливание происходит только при
