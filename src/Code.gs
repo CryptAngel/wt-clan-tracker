@@ -3624,7 +3624,7 @@ function recalcAllPoints_(quiet, ui) {
       decodeReplayBattlesSafe_(alRow[AL.REPLAY_SEEN_CYCLES]));
 
     const result = computePointsHistoryV4_(playerSnaps, manualHistory, manualStatusMap, replaySeen);
-    shadow.push({ nick: nick, snaps: playerSnaps, seen: replaySeen, manual: manualHistory, now: result,
+    shadow.push({ nick: nick, snaps: playerSnaps, seen: replaySeen, lastSeen: alRow[AL.SEEN], manual: manualHistory, now: result,
                   vacation: alRow[AL.ON_VACATION] === true || alRow[AL.ON_VACATION] === 'TRUE' });
 
     const block = pointsBlock[idx];

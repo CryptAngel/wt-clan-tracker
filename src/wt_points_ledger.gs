@@ -5,8 +5,10 @@
 // адресов. Очки цикла — это лоты по его адресу. Вычитание на границе C обязано
 // забрать лот цикла C-12 (в коде e = C-1-N); если забрало другое — адрес неверен.
 //   manual    — {цикл: очки} офицера: участвует в вычитании и выборе адреса;
-//   joinCycle — цикл вступления: более ранние бои полку очков не дали.
-function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joinCycle) {
+//   joinCycle — цикл вступления: более ранние бои полку очков не дали;
+//   settled   — total последнего снимка уже учитывает вход, который доказан
+//               боями последнего цикла (pointsLedgerSettled_).
+function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joinCycle, settled) {
   const N = POINTS_HISTORY_CYCLES, MAX = CONFIG.MAX_PER_CYCLE;
   const fc = buildFloorCeil_(playerSnaps);
   const cycles = Object.keys(fc).map(Number).filter(function (c) { return c <= currentCycle; })
@@ -125,8 +127,13 @@ function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joi
       resolution: 'needs-game-data' });
   });
   // Не проведено: бои после последнего вливания есть, самого вливания ещё нет.
+  // Ждать входа может только последний сыгранный цикл: любой более поздний бой
+  // сам доказывает вход, и раз total не вырос — за прежний цикл очков не было.
+  let entered = 0;
+  for (let k = first; k <= end; k++) if (seen[k] > 0 && (k < end || settled)) entered = k;
   for (let k = Math.max(login, first); k < end; k++) {
     if (!(seen[k] > 0) || out.history[k]) continue;
+    if (k < entered) { out.methodMap[k] = 'entered'; continue; }
     out.history[k] = Math.min(MAX, seen[k] * PENDING_PTS_PER_BATTLE);
     out.statusMap[k] = PS_PENDING; out.methodMap[k] = 'pending';
     if (recent(k)) out.reviewItems.push({
@@ -147,8 +154,20 @@ function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joi
   return out;
 }
 
-// Сравнение с основным расчётом. entries — { nick, snaps, seen, manual, now,
-// vacation }, где now — результат computePointsHistoryV4_. Сбой на одном игроке
+// Бой попадает к нам раньше, чем страница полка покажет вливание от этого входа.
+// Пока последний известный бой не старше снимка хотя бы на LEDGER_SETTLE_MS,
+// неизменный total ничего не доказывает и прикидку снимать нельзя.
+const LEDGER_SETTLE_MS = 2 * 3600 * 1000;
+
+function pointsLedgerSettled_(x) {
+  const last = x.snaps[x.snaps.length - 1];
+  const battle = parseSnapTs_(x.lastSeen), snap = parseSnapTs_(last[SC.TS]);
+  if (!battle || !snap || getCycleNumber(battle) !== parseInt(last[SC.CYCLE])) return false;
+  return snap.getTime() - battle.getTime() >= LEDGER_SETTLE_MS;
+}
+
+// Сравнение с основным расчётом. entries — { nick, snaps, seen, lastSeen, manual,
+// now, vacation }, где now — результат computePointsHistoryV4_. Сбой на одном игроке
 // не должен скрыть остальных, а сбой сравнения — сорвать пересчёт.
 function pointsLedgerCompare_(entries, currentCycle, kickThreshold) {
   const sum = { cycle: currentCycle, players: 0, cells: 0, changed: 0, balanceNow: 0, balanceLedger: 0,
@@ -159,7 +178,8 @@ function pointsLedgerCompare_(entries, currentCycle, kickThreshold) {
       const pts = x.snaps.map(function (r) { return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0 }; })
         .filter(function (s) { return !isNaN(s.cycle); });
       const joined = joinDateMs_(x.snaps[x.snaps.length - 1][SC.JOIN]);
-      const led = computePointsLedger_(pts, x.seen, currentCycle, x.manual, joined === null ? 0 : getCycleNumber(new Date(joined)));
+      const led = computePointsLedger_(pts, x.seen, currentCycle, x.manual, joined === null ? 0 : getCycleNumber(new Date(joined)),
+                                        pointsLedgerSettled_(x));
       Object.keys(x.manual).forEach(function (c) { led.history[c] = x.manual[c]; led.statusMap[c] = PS_MANUAL; });
       sum.players++;
 
