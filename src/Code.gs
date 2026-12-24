@@ -484,12 +484,12 @@ function setupTriggers_() {
   // CYCLE_ANCHOR остаётся в UTC — этого НЕ БУДЕТ ВИДНО: оба соседних снимка
   // лежат после обеих возможных границ, и вычитание в них выглядит одинаково.
   //
-  // 00:40 выбрано как единственное окно, различающее эти случаи: после
-  // задержки обновления страницы Gaijin (2–20 мин) и до возможной смещённой
-  // границы 01:00.
-  //
   //   спад в 00:40 есть  → граница на месте (00:00)
-  //   спада нет, но есть в 01:32 → граница уехала на час
+  //   спада нет, но есть в 01:32 → граница уехала на час ИЛИ страница
+  //   запоздала: с 07.12.2026 она обновляется позже 00:44
+  //
+  // Снимок без спада не записывается (snapshotStaleGate_): время, когда
+  // страница обновилась, пишет журнал, а не лист.
   //
   // Ежедневный, не только в граничные дни: в обычные дни это просто лишняя
   // точка ряда, а условный запуск лишил бы нас базовой линии для сравнения.
@@ -557,7 +557,7 @@ function runClanSnapshotAtCycleStartMeasured_() {
 // ДРЕЙФ РАСПИСАНИЯ. Фактическое время этого снимка уехало с 23:40 к 23:56 за
 // шесть недель (джиттер GAS накапливается). Когда оно перейдёт полночь,
 // getCycleNumber(now) отдаст уже СЛЕДУЮЩИЙ цикл, а страница Gaijin ещё не
-// обновится (задержка 2–20 мин) — снимок станет «первым снимком» следующего
+// обновится (docs/knowledge.md §1) — снимок станет «первым снимком» следующего
 // цикла с до-вычитательным значением. Это ломает floor в ветке fc.
 // Поэтому цикл вычисляется по намерению: если запуск произошёл в первые
 // BOUNDARY_GRACE_MIN минут после границы, снимок принадлежит предыдущему циклу.
@@ -566,7 +566,7 @@ function runClanSnapshotAtCycleEnd_() {
 }
 
 function runClanSnapshotAtCycleEndMeasured_() {
-  const BOUNDARY_GRACE_MIN = 30; // окно задержки Gaijin (до 20 мин) + запас
+  const BOUNDARY_GRACE_MIN = 30; // наименьшее окно, где страница почти наверняка ещё старая
 
   const now = new Date();
   const tomorrow = new Date(now.getTime() + 86400000);
@@ -603,7 +603,7 @@ function runClanSnapshotAtCycleEndMeasured_() {
 function onOpen() {
   const ui = SpreadsheetApp.getUi();
   const menu = ui.createMenu('🎮 WT Tracker')
-    .addItem('📸 Снимок клана сейчас',          'runClanSnapshot')
+    .addItem('📸 Снимок клана сейчас',          'runClanSnapshotManual')
     .addItem('📊 Пересчитать очки и отчёт',     'runPointsRecalculationManual');
   const modules = wtModules_();
   modules.forEach(function (m) { if (m.menuTop) m.menuTop(menu); });
@@ -680,16 +680,30 @@ function resetTriggers() {
  * @param {number} [forcedCycle] Явный номер цикла для записи в Snapshots.
  *   Нужен триггеру конца цикла: если джиттер GAS увёл запуск за полночь,
  *   часы показывают уже следующий цикл, но снимок по смыслу принадлежит
- *   предыдущему (страница Gaijin обновляется с задержкой 2–20 мин, значит
- *   в ней всё ещё до-вычитательное значение). См. runClanSnapshotAtCycleEnd_.
+ *   предыдущему (страница Gaijin обновляется с задержкой, значит в ней
+ *   всё ещё до-вычитательное значение). См. runClanSnapshotAtCycleEnd_.
  *
  *   ОСТОРОЖНО: эта функция — цель time-based триггеров, а GAS передаёт
  *   таким целям объект события первым аргументом. Поэтому значение
  *   принимается ТОЛЬКО если это конечное число; всё остальное (включая
  *   объект события) игнорируется.
+ * @returns {{written: boolean, outcome: string, reason: string}} Записан ли снимок и почему нет.
  */
 function runClanSnapshot(forcedCycle) {
   return wtPerfRun_('runClanSnapshot', () => runClanSnapshotMeasured_(forcedCycle));
+}
+
+/** Снимок из меню: итог виден сразу, пропуск не выглядит выполненным. */
+function runClanSnapshotManual() {
+  const text = snapshotResultText_(runClanSnapshot());
+  // toast, а не alert: окно ждёт ответа и тратит время выполнения.
+  SpreadsheetApp.getActiveSpreadsheet().toast(text, '📸 Снимок клана', 10);
+}
+
+function snapshotResultText_(r) {
+  if (r.outcome === 'ok') return '✅ выполнено';
+  if (r.written) return '⚠️ снимок записан, но ' + r.reason;
+  return (r.outcome === 'stalePage' ? '⏭ пропущен: ' : '❌ снимок не сделан: ') + r.reason;
 }
 
 function runClanSnapshotMeasured_(forcedCycle) {
@@ -703,7 +717,7 @@ function runClanSnapshotMeasured_(forcedCycle) {
   // снимку — нет. Три минуты плюс обычная работа снимка (до 2 мин)
   // укладываются в 6-минутный лимит. Снимку конца цикла ожидание тоже не
   // вредит: номер цикла уже выбран по намерению, а страница Gaijin
-  // отстаёт от полуночи на 2–20 мин.
+  // отстаёт от полуночи.
   const SNAPSHOT_LOCK_WAIT_MS = 180000;
   const lock = LockService.getScriptLock();
   const waitStart = Date.now();
@@ -711,7 +725,7 @@ function runClanSnapshotMeasured_(forcedCycle) {
     wtPerfFields_({ outcome: 'lockBusy' });
     log_('runClanSnapshot: СНИМОК ПРОПУЩЕН — замок занят дольше ' +
          (SNAPSHOT_LOCK_WAIT_MS / 1000) + ' с');
-    return;
+    return { written: false, outcome: 'lockBusy', reason: 'трекер занят другой работой, повторите позже' };
   }
   const acquired = Date.now();
   const waitedSec = (acquired - waitStart) / 1000;
@@ -723,10 +737,19 @@ function runClanSnapshotMeasured_(forcedCycle) {
     if (!validateMembers_(members)) {
       wtPerfFields_({ outcome: 'invalidRoster' });
       log_('runClanSnapshot: validation failed, skipping');
-      return;
+      return { written: false, outcome: 'invalidRoster', reason: 'страница полка не прочитана' };
     }
     const ss = SpreadsheetApp.getActiveSpreadsheet();
     const currentNicks = members.map(m => m.nick);
+
+    // Снимок конца цикла проверку не проходит: он сознательно несёт
+    // до-вычитательный total и записывается в прошлый цикл.
+    const stale = cycleOverride === null ? snapshotStaleGate_(ss, members, now, 'runClanSnapshot') : null;
+    if (stale) {
+      wtPerfFields_({ outcome: 'stalePage' });
+      log_('runClanSnapshot: СНИМОК ПРОПУЩЕН — ' + stale + '; ' + snapshotRetrySchedule_(now));
+      return { written: false, outcome: 'stalePage', reason: stale };
+    }
 
     // ── CRITICAL: the write itself must never be skipped or half-done ──────
     // If this throws, we want a loud failure — no snapshot is better than a
@@ -771,19 +794,196 @@ function runClanSnapshotMeasured_(forcedCycle) {
       updateDetailDropdown_(ss, currentNicks.slice().sort());
       log_('runClanSnapshot OK: ' + members.length + ' members, cycle ' +
            (cycleOverride !== null ? cycleOverride + ' (forced)' : getCycleNumber(now)));
+      return { written: true, outcome: 'ok', reason: '' };
     } catch (derivedErr) {
       wtPerfFields_({ outcome: 'derivedError' });
       // Snapshot is safely written; only downstream processing failed.
       log_('runClanSnapshot: snapshot written OK, but downstream processing FAILED: ' + derivedErr +
            ' | Report/ActivityLog/Dropdown may be stale until next successful run.');
+      return { written: true, outcome: 'derivedError', reason: 'пересчёт очков и отчёта не завершён (см. журнал)' };
     }
   } catch (e) {
     wtPerfFields_({ outcome: 'error' });
     log_('runClanSnapshot ERROR (snapshot write or fetch failed): ' + e);
+    return { written: false, outcome: 'error', reason: String(e).slice(0, 120) };
   } finally {
     wtPerfSpan_('releaseLock', () => lock.releaseLock());
     wtPerfFields_({ lockHeldMs: Math.max(0, Date.now() - acquired) });
   }
+}
+
+// ── Устаревшая страница после границы цикла ─────────────────────────────
+// Вычитание приходит в 00:00 UTC, а страница Gaijin показывает его позже, и
+// задержка меняется: до декабря 2026 минуты, с 07.12 — больше 44 минут. Снимок
+// со старой страницы записал бы ceil прошлого цикла как floor нового, и
+// движок выдал бы фантомные очки. Поэтому решают данные, а не часы: на
+// обновлённой странице total падает у десятков игроков сразу.
+//
+// Повторы — до 3 часов: дальше страницу проверяют плановые снимки.
+//
+// Насколько верить нулю падений, зависит от числа игроков в сравнении. Когда их
+// мало, законно может не упасть ни у кого: через 12 часов, до вечерних
+// полковых, снимок принимается. Когда их от 20, ноль означает старую
+// страницу, и принятый снимок дал бы фантомные очки всему полку; 48 часов —
+// только чтобы трекер не встал навсегда, если изменится сама игра.
+// По той же причине одно-два падения среди многих — ещё не новая страница:
+// на настоящих границах их было не меньше 19.
+const SNAP_STALE = {
+  RETRY_MIN: 15,
+  RETRY_UNTIL_MIN: 180,
+  MANY: 20,
+  MIN_DROPPED_MANY: 3,
+  ACCEPT_AFTER_MIN: 720,
+  ACCEPT_AFTER_MANY_MIN: 2880,
+  HANDLER: 'runClanSnapshotStaleRetry_',
+  PROP: 'SNAP_STALE_PAGE',
+  // Предел GAS — 20 триггеров на пользователя. Повтор необязателен, а
+  // порции профилей и частая проверка полковых без триггера встанут:
+  // последние два места оставляем им.
+  TRIGGERS_MAX: 18,
+};
+
+// Под замком вызывающего. null — писать как обычно, строка — причина пропуска.
+function snapshotStaleGate_(ss, members, now, who) {
+  let c;
+  // Сбой самой проверки не повод терять снимок.
+  try { c = wtPerfSpan_('snapshotFreshness', () => snapshotPageFreshness_(ss, members, now)); }
+  catch (e) { log_(who + ': свежесть страницы не проверена: ' + e); return null; }
+  if (!c) return null;
+
+  const after = '+' + c.minutes + ' мин после границы цикла ' + c.cycle;
+  if (!c.compared) {
+    log_(who + ': ' + after + ' — сравнить total не с чем, снимок принят без проверки');
+    return null;
+  }
+  const props = PropertiesService.getScriptProperties();
+  let seen = null;
+  try { seen = JSON.parse(props.getProperty(SNAP_STALE.PROP) || 'null'); } catch (e) { seen = null; }
+  if (!seen || seen.cycle !== c.cycle) seen = null;
+
+  const many = c.compared >= SNAP_STALE.MANY;
+  const need = many ? SNAP_STALE.MIN_DROPPED_MANY : 1, fresh = c.dropped >= need;
+  const limit = many ? SNAP_STALE.ACCEPT_AFTER_MANY_MIN : SNAP_STALE.ACCEPT_AFTER_MIN;
+  const fell = 'total упал у ' + c.dropped + ' из ' + c.compared + (fresh ? '' : ', нужно не меньше ' + need);
+  if (!fresh && c.minutes < limit) {
+    const next = { cycle: c.cycle, last: c.minutes, count: (seen ? seen.count : 0) + 1 };
+    try { props.setProperty(SNAP_STALE.PROP, JSON.stringify(next)); }
+    catch (e) { log_(who + ': отметка об устаревшей странице не сохранена: ' + e); }
+    if (c.minutes >= SNAP_STALE.ACCEPT_AFTER_MIN) {
+      log_(who + ': ⚠️ СТРАНИЦА НЕ ОБНОВЛЯЕТСЯ УЖЕ ' + Math.floor(c.minutes / 60) + ' Ч: очки цикла ' + c.cycle +
+           ' не считаются; без подтверждения снимок будет принят через ' + limit / 60 + ' ч после границы');
+    }
+    return 'страница полка ещё не обновилась (' + after + ', ' + fell + ')';
+  }
+
+  wtPerfFields_({ pageFreshAfterMin: fresh ? c.minutes : null, pageStaleLastMin: seen ? seen.last : null });
+  // Настоящая задержка лежит между последним устаревшим и первым свежим чтением.
+  const before = seen ? 'последнее устаревшее чтение на +' + seen.last + ' мин, пропущено снимков: ' + seen.count
+                      : 'устаревших чтений не было';
+  log_(who + ': ' + (fresh
+    ? 'СТРАНИЦА СВЕЖАЯ, ' + after + ': ' + fell + '; ' + before
+    : '⚠️ СНИМОК ПРИНЯТ БЕЗ ПОДТВЕРЖДЕНИЯ, ' + after + ': ' + fell +
+      ', ждать дольше ' + limit / 60 + ' ч нельзя; ' + before));
+  try { props.deleteProperty(SNAP_STALE.PROP); } catch (e) { /* отметка другого цикла не учитывается */ }
+  return null;
+}
+
+// null — снимок текущего цикла уже есть. compared — у скольких общих игроков
+// total мог упасть, dropped — у скольких упал. Читается только хвост
+// рабочего листа: последний снимок в архив не уходит (docs/retention.md §2).
+function snapshotPageFreshness_(ss, members, now) {
+  const cycle = getCycleNumber(now), startMs = getCycleDates_(cycle).start.getTime();
+  const out = { cycle: cycle, minutes: Math.floor((now.getTime() - startMs) / 60000), compared: 0, dropped: 0 };
+  const sh = ss.getSheetByName(SHEETS.SNAPSHOTS), lr = sh.getLastRow();
+  if (lr <= 1) return out;
+  if (snapshotLastCycle_(sh) >= cycle) return null;
+
+  // Снимок конца цикла, уехавший за полночь, базой быть не может: он мог
+  // застать уже обновлённую страницу, и падения относительно него не будет.
+  // Хвост растёт, пока перед базой не покажется предыдущий снимок: по обрезку
+  // базы свежая страница сошла бы за старую — в него могли не попасть упавшие.
+  let rows = [], lastTs = '';
+  for (let n = members.length * 2 + 50; ; n *= 2) {
+    const take = Math.min(n, lr - 1);
+    const tail = sh.getRange(lr - take + 1, 1, take, SC_COLS).getValues();
+    if (tail.some(r => parseInt(r[SC.CYCLE]) >= cycle)) return null;
+    rows = tail.filter(r => { const t = parseSnapTs_(r[SC.TS]); return t && t.getTime() < startMs; });
+    if (rows.length) lastTs = tsToStr_(rows[rows.length - 1][SC.TS]);
+    if (take === lr - 1 || (rows.length && tsToStr_(rows[0][SC.TS]) !== lastTs)) break;
+  }
+  // Пропущен целый цикл — падение могло случиться на прошлой границе.
+  if (!rows.length || parseInt(rows[rows.length - 1][SC.CYCLE]) !== cycle - 1) return out;
+
+  const base = Object.create(null);
+  rows.forEach(r => { if (tsToStr_(r[SC.TS]) === lastTs) base[String(r[SC.NICK])] = r; });
+  members.forEach(m => {
+    const r = base[String(m.nick)], was = r ? parseInt(r[SC.TOTAL]) || 0 : 0;
+    if (!was) return;
+    const total = parseInt(m.totalActivity) || 0;
+    // Уход обнуляет total: падение у вернувшегося говорит о нём, а не о странице.
+    const joinWas = joinDateMs_(r[SC.JOIN]), joinNow = joinDateMs_(m.joinDate);
+    if (joinWas !== null && joinNow !== null ? joinNow > joinWas : total === 0) return;
+    out.compared++;
+    if (total < was) out.dropped++;
+  });
+  return out;
+}
+
+function snapshotLastCycle_(sh) {
+  const lr = sh.getLastRow();
+  return lr > 1 ? parseInt(sh.getRange(lr, SC.CYCLE + 1).getValue()) || 0 : 0;
+}
+
+// Ставит единственный повтор вместо прежнего. Ошибка триггера только
+// журналируется: страницу проверит следующий плановый снимок.
+function snapshotRetrySchedule_(now) {
+  const minutes = (now.getTime() - getCycleDates_(getCycleNumber(now)).start.getTime()) / 60000;
+  if (minutes + SNAP_STALE.RETRY_MIN > SNAP_STALE.RETRY_UNTIL_MIN) return 'повторов больше нет, проверит плановый снимок';
+  try {
+    if (snapshotRetryClear_() >= SNAP_STALE.TRIGGERS_MAX) return 'повтор не поставлен: мало свободных триггеров';
+    ScriptApp.newTrigger(SNAP_STALE.HANDLER).timeBased().after(SNAP_STALE.RETRY_MIN * 60000).create();
+    return 'повтор через ' + SNAP_STALE.RETRY_MIN + ' мин';
+  } catch (e) { return 'повтор не поставлен: ' + e; }
+}
+
+// Сработавший разовый триггер GAS сам не удаляет. Возвращает, сколько
+// триггеров осталось.
+function snapshotRetryClear_() {
+  const all = ScriptApp.getProjectTriggers();
+  const own = all.filter(t => t.getHandlerFunction() === SNAP_STALE.HANDLER);
+  own.forEach(t => ScriptApp.deleteTrigger(t));
+  return all.length - own.length;
+}
+
+// Цель разового триггера. Объект события, который GAS передаёт первым
+// аргументом, в снимок не уходит.
+function runClanSnapshotStaleRetry_() {
+  return wtPerfRun_('runClanSnapshotStaleRetry_', runClanSnapshotStaleRetryMeasured_);
+}
+
+function runClanSnapshotStaleRetryMeasured_() {
+  try { snapshotRetryClear_(); }
+  catch (e) { log_('runClanSnapshotStaleRetry_: триггер не убран: ' + e); }
+  const now = new Date();
+  let failed = '';
+  try {
+    // Свежий снимок уже сделал плановый запуск: лишний пересчёт стёр бы
+    // набранный, но не применённый manual_input.
+    const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEETS.SNAPSHOTS);
+    if (snapshotLastCycle_(sh) >= getCycleNumber(now)) {
+      wtPerfFields_({ outcome: 'retryNotNeeded' });
+      log_('runClanSnapshotStaleRetry_: снимок текущего цикла уже есть, повтор не нужен');
+      return;
+    }
+    const r = runClanSnapshot();
+    if (!r.written && r.outcome !== 'stalePage') failed = r.reason;
+  } catch (e) {
+    wtPerfFields_({ outcome: 'error' });
+    failed = String(e);
+  }
+  // Свой триггер уже удалён: занятый замок, сбой страницы или листа не должны
+  // оборвать цепочку повторов.
+  if (failed) log_('runClanSnapshotStaleRetry_: ' + failed + '; ' + snapshotRetrySchedule_(now));
 }
 
 // Последствия нового снимка для состава: уходы, переименования, last_seen,
@@ -827,7 +1027,8 @@ function snapshotRosterEffects_(ss, members, now, lock) {
 // Возвращает { ok, written, ts, ratings: {ник: рейтинг}, clanRating, reason }.
 function runClanSnapshotLight_() {
   const now = new Date();
-  // Окно задержки страницы Gaijin после границы цикла: до-вычитательный total.
+  // Первые полчаса после границы страница почти наверняка старая: не тратим
+  // запрос. Дальше решает сравнение total (snapshotStaleGate_).
   if (now.getUTCHours() * 60 + now.getUTCMinutes() < 30 && isCycleBoundaryDay_(now)) {
     return { ok: false, reason: 'окно задержки после границы цикла' };
   }
@@ -842,6 +1043,13 @@ function runClanSnapshotLight_() {
       sourceResult: { ok: false, httpStatus: CLAN_PAGE_RESULT_ && CLAN_PAGE_RESULT_.httpStatus || 0,
         reason: CLAN_PAGE_RESULT_ && CLAN_PAGE_RESULT_.reason || 'ростер не распознан' } };
     const ss = SpreadsheetApp.getActiveSpreadsheet();
+    // Повтор не ставим: модуль и так спросит снова на следующей проверке.
+    const stale = snapshotStaleGate_(ss, members, now, 'runClanSnapshotLight_');
+    if (stale) {
+      wtPerfCount_('snapshotLightStalePage');
+      log_('runClanSnapshotLight_: СНИМОК ПРОПУЩЕН — ' + stale);
+      return { ok: false, reason: stale };
+    }
     const ratings = {};
     members.forEach(m => { ratings[m.nick] = parseInt(m.clanRating) || 0; });
     const clanRating = (typeof CLAN_PAGE_META_ !== 'undefined' && CLAN_PAGE_META_) ? CLAN_PAGE_META_.rating : null;
@@ -3935,7 +4143,7 @@ function configActions_() {
   };
   const list = [
     { key: 'act_snapshot', label: '📸 Снимок клана сейчас',
-      run: function () { runClanSnapshot(); return '✅ выполнено'; } },
+      run: function () { return snapshotResultText_(runClanSnapshot()); } },
     { key: 'act_recalc', label: '📊 Пересчитать очки и отчёт',
       run: function () { runPointsRecalculationManual(); return '✅ выполнено'; } },
   ];

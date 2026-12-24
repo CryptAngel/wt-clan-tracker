@@ -10,10 +10,9 @@ function check(cond, label) { console.log((cond ? '   ✅ ' : '   ❌ ') + label
 
 const BASE = [['A1', 1000, '01.06.2026'], ['A2', 800, '01.06.2026'], ['A3', 500, '15.06.2026'],
               ['A4', 0, '15.06.2026'], ['Renamed#1234', 3960, '20.07.2026']];
-const today = (function () {
-  const d = new Date();
-  return String(d.getDate()).padStart(2, '0') + '.' + String(d.getMonth() + 1).padStart(2, '0') + '.' + d.getFullYear();
-})();
+// Середина цикла: на его границе снимок без падений total отбрасывается как
+// устаревший, и стенд зависел бы от часа запуска.
+const NOW = '2026-09-30T12:00:00Z', today = '30.09.2026';
 
 // Три прежних снимка (-50 ч, -26 ч, -2 ч); в первом — ещё и Seen (неполный
 // ростер тех времён), в последнем — extraPrev. Затем runClanSnapshot с
@@ -23,6 +22,12 @@ function scenario(title, extraPrev, cur) {
   const p = load({ secrets: 'example' });
   if (p.loadErrors.length) check(false, 'загрузка ' + p.loadErrors.join('; '));
   const run = code => vm.runInContext(code, p.ctx);
+  run(`var NativeDate = Date;
+    Date = class extends NativeDate {
+      constructor(...a) { super(...(a.length ? a : [NativeDate.parse('${NOW}')])); }
+      static now() { return NativeDate.parse('${NOW}'); }
+      static [Symbol.hasInstance](v) { return v instanceof NativeDate; }
+    };`);
   p.call('setup');
   run(`var T = { ss: SpreadsheetApp.getActiveSpreadsheet() };
     T.snap = function (players, ts) {
