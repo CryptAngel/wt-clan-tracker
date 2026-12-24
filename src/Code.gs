@@ -3580,6 +3580,7 @@ function recalcAllPoints_(quiet, ui) {
   const pointsBlock = alogData.map(r => r.slice(PB_FIRST, PB_LAST + 1));
 
   const allReviewItems = [];
+  const shadow = [];
   let updatedCount = 0;
 
   Object.keys(nickIdx).forEach(nick => {
@@ -3623,6 +3624,8 @@ function recalcAllPoints_(quiet, ui) {
       decodeReplayBattlesSafe_(alRow[AL.REPLAY_SEEN_CYCLES]));
 
     const result = computePointsHistoryV4_(playerSnaps, manualHistory, manualStatusMap, replaySeen);
+    shadow.push({ nick: nick, snaps: playerSnaps, seen: replaySeen, manual: manualHistory, now: result,
+                  vacation: alRow[AL.ON_VACATION] === true || alRow[AL.ON_VACATION] === 'TRUE' });
 
     const block = pointsBlock[idx];
     const put   = function (col, v) { block[col - PB_FIRST] = v; };
@@ -3706,6 +3709,8 @@ function recalcAllPoints_(quiet, ui) {
   // Write Points Review sheet
   buildPointsReviewSheet_(ss, allReviewItems);
   rebuildReport_(ss, snapsByNick);
+  // Последним: листы уже записаны, и сравнение им помешать не может.
+  wtPerfSpan_('pointsLedgerShadow', () => pointsLedgerShadow_(ss, shadow));
 
   return { updatedCount: updatedCount, total: allReviewItems.length, openCount: openCount };
 }

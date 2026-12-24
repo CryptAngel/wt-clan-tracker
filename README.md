@@ -8,7 +8,7 @@ many activity points each member earned in every 3-day cycle, and turns that
 into a report officers can act on: who carries the squadron, who has gone
 quiet, and who is a kick candidate.
 
-> Version 4.2.22. The in-sheet UI and the documentation in [`docs/`](docs/)
+> Version 4.2.23. The in-sheet UI and the documentation in [`docs/`](docs/)
 > are in Russian; code comments are mostly Russian.
 
 <!-- Screenshot: 📊 Report — main table with K.eff, battles, sparkline -->
@@ -160,6 +160,7 @@ src/                    Apps Script project (pushed by clasp)
   wt_config.gs          VERSION and settings
   wt_collector.gs       data collection: squadron page, profiles, Replay API, proxy pool
   wt_points.gs          points engine (floor/ceil)
+  wt_points_ledger.gs   next points engine, compared with the current one in the log only
   wt_maintenance.gs     storage and cleanup
   wt_manual.gs          tools run by hand from the editor
   wt_golden.gs          golden scenarios for the points engine
