@@ -8,8 +8,8 @@
 //   joinCycle — цикл вступления: более ранние бои полку очков не дали;
 //   settled   — total последнего снимка уже учитывает вход, который доказан
 //               боями последнего цикла (pointsLedgerSettled_);
-//   rated     — {цикл: мс} из pointsLedgerRated_: бой полковых, даже если
-//               Replay его не видел.
+//   rated     — {цикл: {at, moves}} из pointsLedgerRated_: бои полковых, даже
+//               если Replay их не видел.
 function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joinCycle, settled, rated) {
   const N = POINTS_HISTORY_CYCLES, MAX = CONFIG.MAX_PER_CYCLE;
   const fc = buildFloorCeil_(playerSnaps);
@@ -174,19 +174,13 @@ function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joi
   for (let k = Math.max(login, first); k < end; k++) {
     if (!fought(k) || out.history[k]) continue;
     if (k < entered) { out.methodMap[k] = 'entered'; continue; }
-    // Рейтинг говорит, что бой был, но не сколько их: прикидывать не от чего.
-    if (!(seen[k] > 0)) {
-      out.statusMap[k] = PS_WAITING; out.methodMap[k] = 'waiting';
-      if (recent(k)) out.reviewItems.push({
-        cycle: k, status: PS_WAITING, deltaTotal: 0, suggested: '', replayConfirmed: false, resolution: 'journal',
-        reason: 'Ждёт входа: рейтинг полковых менялся, значит бой был, но вливания ещё не было. Сколько очков — неизвестно.' });
-      continue;
-    }
-    out.history[k] = Math.min(MAX, seen[k] * PENDING_PTS_PER_BATTLE);
+    // Replay боёв не видел — считаем смены рейтинга: каждая — не меньше одного боя.
+    const byReplay = seen[k] > 0, battles = byReplay ? seen[k] : sqb[k].moves;
+    out.history[k] = Math.min(MAX, battles * PENDING_PTS_PER_BATTLE);
     out.statusMap[k] = PS_PENDING; out.methodMap[k] = 'pending';
     if (recent(k)) out.reviewItems.push({
-      cycle: k, status: PS_PENDING, deltaTotal: 0, suggested: out.history[k], replayConfirmed: true,
-      reason: 'Не проведено: Replay подтверждает ' + seen[k] + ' боёв, но вливания ещё не было.' });
+      cycle: k, status: PS_PENDING, deltaTotal: 0, suggested: out.history[k], replayConfirmed: byReplay,
+      reason: 'Не проведено: ' + (byReplay ? 'Replay подтверждает ' + battles + ' боёв' : 'рейтинг полковых менялся ' + battles + ' раз') + ', но вливания ещё не было.' });
   }
   notes.forEach(function (n) {
     if ((n.kind === 'gap' || n.kind === 'unknown-drop') && out.statusMap[n.cycle] === PS_OK) out.statusMap[n.cycle] = PS_ESTIMATED;
@@ -203,10 +197,14 @@ function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joi
 }
 
 // Смена личного рейтинга полковых между снимками одного цикла — это бой, даже
-// если Replay его пропустил. {цикл: мс первого снимка со сменой}.
+// если Replay его пропустил. {цикл: {at — мс первого снимка со сменой, moves — сколько смен}}.
 function pointsLedgerRated_(rows) {
   const out = {};
-  wtSqbRatingMoves_(rows).forEach(function (m) { if (!m.crossed && !out[m.cycle]) out[m.cycle] = m.at; });
+  wtSqbRatingMoves_(rows).forEach(function (m) {
+    if (m.crossed) return;
+    if (!out[m.cycle]) out[m.cycle] = { at: m.at, moves: 0 };
+    out[m.cycle].moves++;
+  });
   return out;
 }
 
@@ -222,7 +220,7 @@ function pointsLedgerSettled_(x, rated) {
   const last = x.snaps[x.snaps.length - 1], cycle = parseInt(last[SC.CYCLE]), snap = parseSnapTs_(last[SC.TS]);
   if (!snap) return false;
   const old = function (ms) { return snap.getTime() - ms >= LEDGER_SETTLE_MS; };
-  if (rated && rated[cycle] && old(rated[cycle])) return true;
+  if (rated && rated[cycle] && old(rated[cycle].at)) return true;
   const battle = parseSnapTs_(x.lastSeen);
   if (!battle || getCycleNumber(battle) !== cycle || !old(battle.getTime())) return false;
   const first = parseSnapTs_(x.snaps.filter(function (r) { return parseInt(r[SC.CYCLE]) === cycle; })[0][SC.TS]);

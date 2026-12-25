@@ -110,7 +110,6 @@ function newRow_(width) {
 // Points status values
 const PS_OK        = 'ok';        // computed from confirmed ΔTotal + points[C-11]
 const PS_PENDING   = 'pending';   // player hasn't logged in yet this cycle
-const PS_WAITING   = 'waiting';   // бой был (виден только по рейтингу полковых), очков ещё нет: в сумме 0
 const PS_ESTIMATED = 'estimated'; // best-effort (initial total non-zero, C-11 unclear)
 const PS_CONFLICT  = 'conflict';  // result outside [0, MAX_PER_CYCLE] — needs review
 const PS_MANUAL    = 'manual';    // officer set this value by hand
@@ -2265,8 +2264,9 @@ function rebuildReport_(ss, historyByNick) {
               const done = Object.keys(ptsHist).map(Number)
                 .filter(function (c) { return c < currentCycle; })
                 .sort(function (a, b) { return b - a; });
-              const marks = function (st) { return { c0: cs[done[0]] === st, c1: cs[done[1]] === st, c2: cs[done[2]] === st }; };
-              return Object.assign(marks(PS_PENDING), { wait: marks(PS_WAITING) });
+              return { c0: cs[done[0]] === PS_PENDING,
+                       c1: cs[done[1]] === PS_PENDING,
+                       c2: cs[done[2]] === PS_PENDING };
             })()};
   });
 
@@ -2354,8 +2354,7 @@ function rebuildReport_(ss, historyByNick) {
       + `DevTools → Network → любой запрос к warthunder.com → Headers → Cookie. `
       + `Пока не обновишь, бои и last_seen считаются по профилям и отстают.`
     : `👤 Профили: ${profFresh}   🎮 Реплеи: ${replayFresh}   ${discordFresh}`
-      + `синим курсивом — ожидается начисление (игрок отыграл, вливание при следующем логине), `
-      + `0⏳ — бой был, сколько очков придёт, неизвестно`;
+      + `синим курсивом — ожидается начисление (игрок отыграл, вливание при следующем логине)`;
 
   const banner = repSh.getRange(4, 1, 1, bannerCols).merge().setValue(freshLabel);
   if (cookiesBad) {
@@ -2453,15 +2452,6 @@ function rebuildReport_(ss, historyByNick) {
         .setFontColor('#3f51b5')
         .setBackground('#e8eaf6');
     }
-    // «Ждёт»: в ячейке остаётся число 0 — по нему считают сумму и правило двух нулей.
-    const waitA1 = [];
-    players.forEach(function (p, i) {
-      const w = (p.pendingCols || {}).wait || {};
-      if (w.c2) waitA1.push('I' + (i + 6));
-      if (w.c1) waitA1.push('J' + (i + 6));
-      if (w.c0) waitA1.push('K' + (i + 6));
-    });
-    waitA1.forEach(function (a) { repSh.getRange(a).setNumberFormat('0"⏳"'); });
 
     players.forEach((p,i) => {
       const row = i + 6;
@@ -2542,7 +2532,6 @@ function rebuildReport_(ss, historyByNick) {
             keff: p.keff, c0: p.c0, c1: p.c1, c2: p.c2,
             newcomer: !!p.newcomerNoShow, onZeros: p.c0 === 0 && p.c1 === 0,
             pending: !!(pc.c0 || pc.c1 || pc.c2),
-            wait: pc.wait && (pc.wait.c0 || pc.wait.c1 || pc.wait.c2) ? pc.wait : undefined,
             battlesNow: rb[currentCycle] || 0,
             dark: !!p.kickDark, sqb: p.kickSqb || '', sqbPlays: p.rating > 0,
           };
@@ -2590,8 +2579,6 @@ function rebuildReport_(ss, historyByNick) {
         ? '🆕 вступил в цикле ' + p.startCycle + (p.rating > 0 ? ', обычных боёв нет, полковые есть' : ', боёв нет')
         : '';
       const last = [price, why].filter(String).join(' · ') || calcTrend_(p.c3, p.c2, p.c1, p.c0);
-      const wait = (p.pendingCols || {}).wait || {};
-      const pts = function (k) { return p[k] === null ? '—' : wait[k] ? p[k] + '⏳' : p[k]; };
 
       repSh.getRange(kickTop+1+i, 12, 1, 4).setNumberFormat('@'); // K.эфф, Бои, Полковые, Онлайн
       repSh.getRange(kickTop+1+i, 6, 1, 1).setNumberFormat('@');  // Цикл.
@@ -2606,7 +2593,9 @@ function rebuildReport_(ss, historyByNick) {
           p.cycles + ' (' + p.cyclesLifetime + ')',
           p.total,
           p.avg !== null ? p.avg : '—',
-          pts('c2'), pts('c1'), pts('c0'),
+          p.c2  !== null ? p.c2  : '—',
+          p.c1  !== null ? p.c1  : '—',
+          p.c0  !== null ? p.c0  : '—',
           Math.round(p.keff * 100) + '%',
           p.battles ? p.battles.text : '—',
           p.squadron || '—',
@@ -2915,7 +2904,7 @@ function updatePlayerDetail_(nick) {
       const d = getCycleDates_(cn);
       detRows.push({
         values: ['#'+cn, fmtDate_(d.start)+' – '+fmtDate_(d.end), '—', '—', '—',
-                 returnedIn !== null && cn < returnedIn ? '· до возвращения' : '· вне окна', '—'],
+                 returnedIn !== null && cn < returnedIn ? '· раньше' : '· вне окна', '—'],
         bg: '#f5f5f5'
       });
       continue;
@@ -2940,8 +2929,7 @@ function updatePlayerDetail_(nick) {
     // Значение не из кэша, а восстановлено из снимков: в движок оно не идёт
     // и в K.эфф не входит — офицер должен различать.
     if (recomputedFrom !== null && cn < recomputedFrom) status += ' 🗄';
-    if      (cycStatus === PS_WAITING)   status  = '⏳ ждёт очков';  // не «мёртвый» ноль: бой был
-    else if (cycStatus === PS_MANUAL)    status += ' ✍️';
+    if      (cycStatus === PS_MANUAL)    status += ' ✍️';
     else if (cycStatus === PS_PENDING)   status += ' ⏳';  // мнимое, ждём вливания
     else if (cycStatus === PS_ESTIMATED) status += ' ~';
     else if (cycStatus === PS_CONFLICT)  status += ' ⚠';
@@ -4055,7 +4043,7 @@ function buildPointsReviewSheet_(ss, reviewItems) {
     const rng = prSh.getRange(i + 2, 1, 1, PR_COLS);
     if (PR_IS_OPEN_(r[9])) {
       rng.setBackground(r[2] === PS_CONFLICT ? '#ffcdd2'
-                      : r[2] === PS_PENDING || r[2] === PS_WAITING ? '#fff9c4' : '#ffe0b2');
+                      : r[2] === PS_PENDING  ? '#fff9c4' : '#ffe0b2');
     } else {
       rng.setBackground('#fafafa').setFontColor('#999999').setFontStyle('italic');
     }

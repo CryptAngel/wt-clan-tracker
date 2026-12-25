@@ -98,7 +98,7 @@ function verifyAgainstGameRefs() {
       const want = GAME_REFS[nick][c];
       const got  = hist[c];
       const st   = stat[c] || '';
-      if (st === PS_PENDING || st === PS_WAITING) return;
+      if (st === PS_PENDING) return;
       compared++;
       if (got === want) { ok++; return; }
       diffs.push({ nick: nick, cycle: c, game: want,
@@ -373,7 +373,7 @@ function validateReviewPlan() {
   getLatestNicks_(ss).forEach(function (n) { roster[n] = true; });
   const currentCycle = getCycleNumber(new Date());
   const snapsByNick = snapshotsByNick_(allSnaps), exits = alumniExits_(ss);
-  const tally  = { open: 0, stale: 0, left: 0, passedBy: 0, journal: 0, needsGame: 0 };
+  const tally  = { open: 0, stale: 0, left: 0, passedBy: 0, needsGame: 0 };
   const clamps = [], passed = [], open = [];
   alogData.forEach(function (alRow) {
     const nick  = alRow[AL.NICK];
@@ -396,7 +396,6 @@ function validateReviewPlan() {
       .forEach(function (c) { if ((res.methodMap || {})[c] === 'fc') lastFc = c; });
     (res.reviewItems || []).forEach(function (it) {
       const stale = (currentCycle - it.cycle) > POINTS_HISTORY_CYCLES;
-      if (it.resolution === 'journal')              { tally.journal++;  return; }
       if (stale)                                    { tally.stale++;    return; }
       if (!roster[nick])                            { tally.left++;     return; }
       if (it.status === PS_PENDING && lastFc !== null && lastFc > it.cycle + 3) {
@@ -417,7 +416,7 @@ function validateReviewPlan() {
   Logger.log('всего строк Review: ' +
     (tally.open + tally.stale + tally.left + tally.passedBy + tally.journal + tally.needsGame));
   Logger.log('закрывается: stale=' + tally.stale + ' left=' + tally.left +
-             ' passed-by=' + tally.passedBy + ' journal=' + tally.journal);
+             ' passed-by=' + tally.passedBy);
   Logger.log('остаётся открытыми: ' + tally.open + ' + нужна игра: ' + tally.needsGame);
   Logger.log('\n─── СЛИПШИЕСЯ ВЛИВАНИЯ (' + clamps.length + ')\n' + clamps.join('\n'));
   Logger.log('\n─── PASSED-BY (' + passed.length + ')\n' + passed.join('\n'));

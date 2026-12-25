@@ -37,12 +37,11 @@ function snaps(lots, from, to) {
 }
 const full = (from, to, amt) => { const r = []; for (let k = from; k <= to; k++) r.push({ k, amt, post: k + 1 }); return r; };
 const seenOf = lots => lots.reduce((s, l) => { s[l.k] = 5; return s; }, {});
-const ledger = (pts, seen, T, man, join, settled, rated) => X.computePointsLedger_(pts, seen, T, man || {}, join === undefined ? 1 : join, settled, rated);
+const ledger = (pts, seen, T, man, join, settled, rated) => X.computePointsLedger_(pts, seen, T, man || {}, join === undefined ? 1 : join, settled,
+  rated && Object.keys(rated).reduce((m, c) => { m[c] = { at: 1, moves: rated[c] }; return m; }, {}));   // {цикл: сколько смен рейтинга}
 const bal = (pts, r, T) => { const it = []; X.checkWindowBalance_(pts, r.history, r.statusMap, T, it); return it.length; };
-// «15?» — не проведено, «ждёт» — бой был, очков неизвестно сколько, «31~» —
-// адрес предположительный, «50!» — правка.
-const cell = (r, k) => r.history[k] === undefined ? '—' : r.statusMap[k] === 'waiting' && r.history[k] === 0 ? 'ждёт'
-  : r.history[k] + ({ pending: '?', estimated: '~', manual: '!' }[r.statusMap[k]] || '');
+// «15?» — не проведено, «31~» — адрес предположительный, «50!» — правка.
+const cell = (r, k) => r.history[k] === undefined ? '—' : r.history[k] + ({ pending: '?', estimated: '~', manual: '!' }[r.statusMap[k]] || '');
 const win = (r, a, b) => { const o = []; for (let k = a; k <= b; k++) o.push(cell(r, k)); return o.join(','); };
 
 console.log('\n== сценарии');
@@ -81,8 +80,8 @@ console.log('\n== сценарии');
   // 25.12: граница 00:00, окно сдвинулось в 01:27, первый снимок в 01:31, бой в 00:42.
   check(settled([1.52, 22], txt(at(0.7))) === false && settled([1.52, 22], txt(at(1.6))) === true, 'бой до первого снимка цикла вход не доказывает, после — доказывает');
 
-  const rated = rows => J(X.pointsLedgerRated_(rows)), one = h => J({ 66: at(h).getTime() });
-  check(rated([row(1, 66, 100), row(5, 66, 120), row(9, 66, 130)]) === one(5), 'смена рейтинга внутри цикла — бой, время первой смены');
+  const rated = rows => J(X.pointsLedgerRated_(rows)), one = (h, moves) => J({ 66: { at: at(h).getTime(), moves: moves || 1 } });
+  check(rated([row(1, 66, 100), row(5, 66, 120), row(9, 66, 130), row(12, 66, 130)]) === one(5, 2), 'смена рейтинга внутри цикла — бой: время первой, счёт всех');
   check(rated([row(1, 66, 100), row(5, 66, 80)]) === one(5) && rated([row(1, 66, 0), row(5, 66, 30)]) === one(5), 'рейтинг упал или поднялся с нуля — тоже бой');
   check(rated([row(-2, 65, 100), row(1, 66, 120), row(5, 66, 120)]) === '{}', 'смена через границу цикла не считается');
   check(rated([row(1, 66, 1400), row(5, 66, 0), row(9, 66, 0)]) === '{}', 'обнуление не бой');
@@ -114,12 +113,11 @@ console.log('\n== сценарии');
 }
 { // Последний сыгранный цикл известен только по рейтингу, вливания нет.
   const lots = full(1, 12, 200), pts = snaps(lots, 1, 16), r = ledger(pts, seenOf(lots), 16, {}, 1, false, { 15: 1 });
-  check(win(r, 12, 15) === '200,0,0,ждёт' && r.history[15] === 0 && !bal(pts, r, 16) && r.reviewItems.length === 1, 'ждёт входа, число не выдумано: ' + win(r, 12, 15));
-  const big = full(1, 12, 200).concat([{ k: 13, amt: 360, post: 14 }]), rk = ledger(snaps(big, 1, 16), seenOf(big), 16, {}, 1, false, { 15: 1 });
-  check(win(rk, 13, 15) === '360,0,ждёт' && rk.history[14] === 0 && rk.history[15] === 0, 'два нуля остаются двумя нулями');
-  check(r.reviewItems[0].resolution === 'journal' && X.PR_IS_OPEN_('journal') === false, 'решения офицера «ждёт» не просит');
+  check(win(r, 12, 15) === '200,0,0,15?' && !bal(pts, r, 16) && r.reviewItems.length === 1 && r.reviewItems[0].status === 'pending' && /рейтинг полковых менялся 1 раз/.test(r.reviewItems[0].reason), 'прикидка по рейтингу: ' + win(r, 12, 15));
+  check(win(ledger(pts, seenOf(lots), 16, {}, 1, false, { 15: 8 }), 15, 15) === '120?' && win(ledger(pts, seenOf(lots), 16, {}, 1, false, { 15: 40 }), 15, 15) === '360?', '15 за каждую смену, не больше 360');
+  check(win(ledger(pts, Object.assign(seenOf(lots), { 15: 2 }), 16, {}, 1, false, { 15: 8 }), 15, 15) === '30?', 'бои в Replay есть — считаются они');
   check(win(ledger(pts, seenOf(lots), 16, {}, 1, true, { 15: 1, 16: 1 }), 14, 15) === '0,0', 'смена рейтинга в текущем цикле доказала вход — ноль');
-  check(win(ledger(pts, Object.assign(seenOf(lots), { 13: 3 }), 16, {}, 1, false, { 15: 1 }), 12, 15) === '200,0,0,ждёт', 'более поздний цикл по рейтингу снимает прикидку у раннего');
+  check(win(ledger(pts, Object.assign(seenOf(lots), { 13: 3 }), 16, {}, 1, false, { 15: 1 }), 12, 15) === '200,0,0,15?', 'более поздний цикл по рейтингу снимает прикидку у раннего');
 }
 { // Рейтинг не двигает начало Replay: до него отсутствие боёв ничего не значит.
   // На границе c14 выпали 50 и до первого снимка пришли новые 50: total не изменился.
@@ -376,7 +374,7 @@ console.log('\n== один расчёт для таблицы, карточки 
   check(ret && ret.updatedCount === 8 && !ret.failed.length, 'посчитаны все: ' + J(ret));
   check(last('Kick') === '0' && last('Kick', 2) === '0' && last('Same') === '200', 'позднее вливание второй раз не засчитано: ' + win(asRes(al().Kick), cyc - 13, cyc - 1));
   check(last('Enter') === '0' && last('Fresh') === '15?' && last('Early') === '15?', 'last_seen доходит из листа до книги: ' + [last('Enter'), last('Fresh'), last('Early')]);
-  check(last('Rate') === 'ждёт', 'рейтинг доходит из листа до книги: ' + last('Rate'));
+  check(last('Rate') === '15?', 'рейтинг доходит из листа до книги: ' + last('Rate'));
   check(win(asRes(al().Back), cyc - 4, cyc - 1) === '0,77~,0,0' && last('Back', 7) === '—', 'вернувшийся — только новое членство: ' + win(asRes(al().Back), cyc - 8, cyc - 1));
   const legacy = al().Same;
   check(legacy[AL.LAST_PROC_CYCLE] === cyc - 1 && legacy[AL.LAST_PROC_TOTAL] === 2200 && legacy[AL.START_CYCLE] === cyc - 20 && legacy[AL.INITIAL_TOTAL] === 0 &&
@@ -389,10 +387,9 @@ console.log('\n== один расчёт для таблицы, карточки 
   const rv = rep.getRange(1, 1, 200, 16).getValues(), kickAt = rv.findIndex(r => /^🚨/.test(r[0]));
   const rowOf = (n, kick) => rv.findIndex((r, i) => String(r[3]) === n && (kick ? i > kickAt : i < kickAt));
   const rate = rowOf('Rate');
-  check(rv[rate][10] === 0 && S.cell(rate + 1, 11).numberFormat === '0"⏳"' && S.cell(rowOf('Same') + 1, 11).numberFormat === '0', 'Report: в ячейке число 0 с пометкой ⏳, у соседей пометки нет');
-  check(rowOf('Newbie', true) > 0 && /обычных боёв нет, полковые есть/.test(rv[rowOf('Newbie', true)][15]) && rv[rowOf('Newbie', true)][10] === '0⏳', 'новичок со «ждёт» остаётся в кик-листе: ' + rv[rowOf('Newbie', true)][15]);
+  check(rv[rate][10] === 15 && S.cell(rate + 1, 11).fontStyle === 'italic' && S.cell(rowOf('Same') + 1, 11).fontStyle !== 'italic', 'Report: прикидка по рейтингу наклонная, соседи нет');
+  check(!rv.some((r, i) => i > kickAt && String(r[3]) === 'Newbie' && /вступил в цикле/.test(r[15])), 'новичок с прикидкой по рейтингу — не «боёв нет»');
   check(rowOf('Kick', true) > 0 && rowOf('Rate', true) < 0, 'два нуля — в кик-листе');
-  check(!/мнимые/.test(rv[kickAt][0]), '«ждёт» мнимым числом не считается');
 
   // Карточка без кэша обязана дать то же, что таблица.
   const card = n => { X.CN = n; run('updatePlayerDetail_(CN)'); const m = {}; run('L.ss.getSheetByName(SHEETS.DETAIL).getDataRange().getValues()').forEach(r => { const q = String(r[0]).match(/^#(\d+)$/); if (q) m[q[1]] = r; }); return m; };
@@ -405,10 +402,10 @@ console.log('\n== один расчёт для таблицы, карточки 
     Object.keys(want.history).forEach(c => { if (+c === cyc || !fresh[c]) return; if (J(fresh[c]) !== J(cached[c]) || parseInt(String(fresh[c][3]).replace('≈', '')) !== want.history[c]) off.push(n + ' c' + c + ': ' + fresh[c].join('|') + ' / ' + cached[c].join('|')); });
   });
   check(!off.length, 'карточка с кэшем и без кэша равна таблице: ' + off.slice(0, 4));
-  check(card('Rate')[cyc - 1][5] === '⏳ ждёт очков' && card('Rate')[cyc - 1][3] === 0, 'карточка: ' + card('Rate')[cyc - 1].join(' | '));
+  check(/⏳$/.test(card('Rate')[cyc - 1][5]) && card('Rate')[cyc - 1][3] === '≈15', 'карточка: ' + card('Rate')[cyc - 1].join(' | '));
   check(!logs.some(l => /пересчёт истории по снимкам не удался/.test(l)), 'карточка считается без сбоев');
   const back = card('Back');
-  check(Object.keys(back).filter(c => +c < cyc - 4).every(c => /до возвращения/.test(back[c][5])), 'карточка вернувшегося: прошлое членство не смешано');
+  check(Object.keys(back).filter(c => +c < cyc - 4).every(c => /· раньше/.test(back[c][5])), 'карточка вернувшегося: прошлое членство не смешано');
 
   // Ручной разбор видит те же числа.
   run('MANUAL_NICKS_ = null'); X.AUD = NICKS;
