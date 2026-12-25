@@ -1,4 +1,4 @@
-// Кик-лист с ценой для рейтинга полковых: состав списка, цена, затемнение, цель,
+// Кик-лист с ценой для рейтинга полковых: состав, группы и порядок, цена, цель,
 // инструкция, старые объединения, сообщение Discord. Рейтинги — снимок полка
 // 25.12.2026 без ников. Код выхода 0 — всё прошло. KICK_SRC — папка с мутациями.
 'use strict';
@@ -63,14 +63,17 @@ function world(o) {
     const v = rep.getRange(1, 1, 400, 16).getValues(), k = v.findIndex(r => /^🚨/.test(r[0])), h = v.findIndex((r, i) => i > k && r[0] === '#');
     const rows = {};
     if (h >= 0) for (let i = h + 1; i < v.length && v[i][0] !== ''; i++) rows[v[i][3]] = Object.assign(v[i].slice(), { row: i + 1 });
-    return { title: v[k][0], kickRow: k + 1, guide: v.slice(k + 1, h < 0 ? k + 1 : h).map(r => r[0]).filter(String), head: h >= 0 ? v[h][15] : '', rows };
+    const guide = [], end = h + 1 + Object.keys(rows).length; let guideRow = 0;   // легенда — после списка и пустой строки
+    if (h >= 0) for (let i = end + 1; i < v.length && v[i][0] !== ''; i++) { guide.push(v[i][0]); guideRow = guideRow || i + 1; }
+    return { title: v[k][0], kickRow: k + 1, guide, guideRow, head: h >= 0 ? v[h][15] : '', rows };
   };
   rebuild();
   return { p, X, run, S, rep, rebuild, block, players, setPlayers, cyc, cache: () => JSON.parse(p.gas.state.props.get('DISCORD_KICK_CACHE')), said: re => p.gas.state.logs.some(l => re.test(l)) };
 }
 const cost = (b, n) => b.rows[n] && b.rows[n][15];
+const whole = b => b.guide.join(' ');
 
-console.log('\n== 25.12: цены, затемнение, инструкция');
+console.log('\n== 25.12: цены, группы, инструкция');
 const HIST = {   // пр-3 — смена видна на границе; остальные — внутри цикла
   K2: [['2026-12-19T02:00:00.000Z', 65, 1432], ['2026-12-15T21:00:00.000Z', 63, 1400]],   // строки листа не по времени
   K4: [['2026-12-17T10:00:00.000Z', 64, 1430], ['2026-12-24T10:00:00.000Z', 66, 1440], ['2026-12-24T22:00:00.000Z', 66, 1448]],
@@ -82,16 +85,22 @@ const HIST = {   // пр-3 — смена видна на границе; ост
 {
   const w = world({ hist: HIST }), b = w.block();
   check(Object.keys(b.rows).length === 11 && w.cyc === 67, 'состав списка прежний, 11 кандидатов');
-  const want = { K2: '⬛ −179 · ⚔️ пр-3', K4: '⬛ −195 · ⚔️ пр-1', K6: '⬛ −225 · ⚔️ сейчас', K3: '−66 · ⚔️ давно', K5: '−25 · ⚔️ давно', K8: '−2 · ⚔️ давно',
+  const want = { K2: '🛡️ −179 · ⚔️ пр-3', K4: '🛡️ −195 · ⚔️ пр-1', K6: '🛡️ −225 · ⚔️ сейчас', K3: '−66 · ⚔️ давно', K5: '−25 · ⚔️ давно', K8: '−2 · ⚔️ давно',
     K9: '−67 · ⚔️ давно', K10: '−19 · ⚔️ давно', K11: '−16 · ⚔️ пр-1' };
   Object.keys(want).forEach(n => check(cost(b, n) === want[n], n + ': ' + cost(b, n)));
-  check(/угасает|падает|мертв/.test(cost(b, 'K1')) && cost(b, 'K1') === w.X.calcTrend_(200, 360, 15, 0), 'рейтинг 0 — тренд, как раньше: ' + cost(b, 'K1'));
-  check(b.head === 'Цена кика · полковые', 'подпись колонки');
-  check(b.guide[0] === '«−225» — сколько рейтинга потеряет полк, если кикнуть игрока сейчас. ⬛ — потеря от 100. «⚔️ сейчас» — когда он последний раз играл полковые.', b.guide[0]);
-  check(b.guide[1] === 'Место 84, цель топ-100, запас 1 132 (граница на 25.12 22:05 UTC). Все светлые сразу: −287. Весь список: −1 375, вылет из топ-100. До конца сезона 6 дней. Решает офицер.' && b.guide.length === 2, b.guide[1]);
+  check(/угасает|падает|мертв/.test(cost(b, 'K1')) && cost(b, 'K1') === 'без потерь · ' + w.X.calcTrend_(200, 360, 15, 0), 'рейтинг 0 — без потерь и тренд: ' + cost(b, 'K1'));
+  check(b.head === 'Цена · ⚔️ последние полковые', 'подпись колонки');
+  check(b.guide[0] === 'Место 84, цель топ-100, запас 1 132 (граница на 25.12 22:05 UTC). До конца сезона 6 дней. Решает офицер.', b.guide[0]);
+  check(b.guide[1] === 'Без потерь: 2. Рейтинга полковых у них нет, полк ничего не теряет.' && b.guide[2] === 'Дёшево: 6. Все сразу: −287.' &&
+        b.guide[3] === '🛡️ Дорого: 3. Каждый — от −100. Весь список: −1 375, вылет из топ-100.' && b.guide.length === 4, b.guide.slice(1).join(' | '));
+  check(Object.keys(b.rows).join() === 'K7,K1,K11,K10,K3,K9,K8,K5,K4,K6,K2', 'порядок: без потерь, дёшево, дорого; внутри — от самых неактивных: ' + Object.keys(b.rows));
+  check(Object.values(b.rows).map(r => r[0]).join() === '1,2,3,4,5,6,7,8,9,10,11', 'номера по порядку');
   const st = n => { const c = w.S.cell(b.rows[n].row, 16), a = w.S.cell(b.rows[n].row, 1); return [a.background, c.background, c.fontColor].join(); };
-  check(st('K2') === '#404040,#404040,#ffffff' && st('K3') === '#ffebee,#ffebee,#000000', 'тёмная строка целиком, светлая прежняя');
-  const g = b.kickRow + 1;
+  check(st('K7') === '#ffcdd2,#ffcdd2,#000000' && st('K8') === '#fff3e0,#fff3e0,#000000' && st('K2') === '#fafafa,#fafafa,#808080', 'три вида строк: ' + [st('K7'), st('K8'), st('K2')].join(' | '));
+  const look = i => { const c = w.S.cell(b.guideRow + i, 16); return c.background + ',' + c.fontColor; };
+  check([0, 1, 2, 3].map(look).join(' ') === '#ffffff,#000000 #ffcdd2,#000000 #fff3e0,#000000 #fafafa,#808080', 'строка инструкции окрашена как её группа');
+  const g = b.guideRow;
+  check(b.rows.K7.row === b.kickRow + 2 && g === b.kickRow + 2 + 11 + 1, 'шапка сразу под заголовком, легенда — под списком через строку');
   check(!w.S.merges.some(m => m[0] === g || m[0] === g + 1) && w.S.cell(g, 1).horizontalAlignment === 'left' && w.S.cell(g, 1).wrapStrategy === 'OVERFLOW', 'инструкция не объединена, текст влево поверх соседних');
 }
 
@@ -105,51 +114,52 @@ console.log('\n== объединения прежней пересборки');
   check(w.rep.getRange(k0, 2).getValue() !== '' && w.run('reportDataRange_(ss.getSheetByName(SHEETS.REPORT)).count') === 134, 'строка игрока на месте прежнего заголовка целая');
   w.setPlayers(w.players.slice(0, 40)); w.rebuild();
   const b2 = w.block();
-  check(w.S.merges.filter(m => m[0] > 4).length === 1 && Object.keys(b2.rows).length === 11 && b2.guide.length === 2, 'и когда состав уменьшился');
+  check(w.S.merges.filter(m => m[0] > 4).length === 1 && Object.keys(b2.rows).length === 11 && b2.guide.length === 4, 'и когда состав уменьшился');
 }
 
 console.log('\n== срок');
-const dark = w => Object.values(w.block().rows).filter(r => /^⬛/.test(r[15])).length;
+const dark = w => Object.values(w.block().rows).filter(r => /^🛡️/.test(r[15])).length;
 {
   const at = (iso, cfg) => world({ at: iso, cfg: cfg || {}, standing: null });
   let w = at('2026-12-10T23:59:00.000Z');
-  check(dark(w) === 0 && cost(w.block(), 'K2') === '−179 · ⚔️ давно' && !/⬛|светлые/.test(w.block().guide.join()), 'раньше трёх недель до сброса — цена без затемнения');
-  w = at('2026-12-11T00:00:00.000Z'); check(dark(w) === 3, 'ровно за три недели — затемнение');
-  w = at('2026-12-31T23:00:00.000Z'); check(dark(w) === 3 && /Сегодня последний день сезона/.test(w.block().guide[1]), 'последний день: ' + w.block().guide[1]);
-  w = at('2027-01-01T05:00:00.000Z'); check(dark(w) === 0 && /До конца сезона 58 дней/.test(w.block().guide[1]), 'после сброса 01.01 — уже новый сезон, хотя расписание меняется в 14:00');
+  check(dark(w) === 0 && cost(w.block(), 'K2') === '−179 · ⚔️ давно' && / С потерей рейтинга: 9\. Все сразу: −1 375\.$/.test(whole(w.block())) && !/🛡️|Дёшево/.test(whole(w.block())), 'раньше трёх недель до сброса — цена без «Дорого»: ' + whole(w.block()));
+  w = at('2026-12-11T00:00:00.000Z'); check(dark(w) === 3, 'ровно за три недели — «Дорого»');
+  w = at('2026-12-31T23:00:00.000Z'); check(dark(w) === 3 && /Сегодня последний день сезона/.test(w.block().guide[0]), 'последний день: ' + w.block().guide[0]);
+  w = at('2027-01-01T05:00:00.000Z'); check(dark(w) === 0 && /До конца сезона 58 дней/.test(w.block().guide[0]), 'после сброса 01.01 — уже новый сезон, хотя расписание меняется в 14:00');
   check(dark(at('2026-11-05T12:00:00.000Z', { kick_sqb_weeks: 9 })) === 3, 'kick_sqb_weeks = 9 — весь сезон');
   check(dark(at('2026-12-25T22:05:00.000Z', { kick_sqb_weeks: 0 })) === 0, 'kick_sqb_weeks = 0 — никогда');
-  w = at('2026-12-30T10:00:00.000Z'); check(/До конца сезона 1 день\./.test(w.block().guide[1]), '1 день');
-  w = at('2026-12-29T10:00:00.000Z'); check(/До конца сезона 2 дня\./.test(w.block().guide[1]), '2 дня');
+  w = at('2026-12-30T10:00:00.000Z'); check(/До конца сезона 1 день\./.test(w.block().guide[0]), '1 день');
+  w = at('2026-12-29T10:00:00.000Z'); check(/До конца сезона 2 дня\./.test(w.block().guide[0]), '2 дня');
 }
 
 console.log('\n== kick_sqb_cost');
 {
   let w = world({ cfg: { kick_sqb_cost: 0 } });
-  check(dark(w) === 0 && cost(w.block(), 'K2') === '−179 · ⚔️ давно', '0 — не затемнять, цена видна');
-  w = world({ cfg: { kick_sqb_cost: 179 } }); check(dark(w) === 3 && /⬛ — потеря от 179/.test(w.block().guide[0]), '179 — ровно порог тоже тёмный');
-  check(dark(world({ cfg: { kick_sqb_cost: 180 } })) === 2, '180 — строка со 179 светлая');
+  check(dark(w) === 0 && cost(w.block(), 'K2') === '−179 · ⚔️ давно' && /С потерей рейтинга: 9/.test(whole(w.block())), '0 — группы «Дорого» нет, цена видна');
+  w = world({ cfg: { kick_sqb_cost: 179 } }); check(dark(w) === 3 && /Каждый — от −179\./.test(whole(w.block())), '179 — ровно порог тоже дорогой');
+  check(dark(world({ cfg: { kick_sqb_cost: 180 } })) === 2, '180 — строка со 179 дешёвая');
   check(dark(world({ cfg: { kick_sqb_cost: '' } })) === 3 && dark(world({ cfg: { kick_sqb_cost: 'много' } })) === 3, 'пусто и не число — 100');
   w = world({ cfg: { kick_sqb_cost: 1 } });
-  check(dark(w) === 9 && /Все светлые/.test(w.block().guide[1]) === false, 'светлых с ценой нет — без строки о них: ' + w.block().guide[1]);
+  check(dark(w) === 9 && !/Дёшево/.test(whole(w.block())) && w.block().guide.length === 3, 'дешёвых нет — без строки о них: ' + whole(w.block()));
 }
 
 console.log('\n== цель');
 {
-  const g = (cfg, o) => world(Object.assign({ cfg: { kick_sqb_target: cfg } }, o)).block().guide[1];
+  const g = (cfg, o) => whole(world(Object.assign({ cfg: { kick_sqb_target: cfg } }, o)).block());
   let s = g('50'); check(/^Место 84, цель топ-50, ниже цели на 3 376 \(граница на 25\.12 22:05 UTC\)\. /.test(s) && !/вылет/.test(s), 'ниже цели: ' + s);
-  s = g('30000'); check(/^Место 84, цель — рейтинг 30 000, запас 135\. Все светлые сразу: −287, ниже цели на 152\. Весь список: −1 375, ниже цели на 1 240\. /.test(s), 'свой рейтинг: ' + s);
+  s = g('30000'); check(/^Место 84, цель — рейтинг 30 000, запас 135\. .*Все сразу: −287, ниже цели на 152\. .*Весь список: −1 375, ниже цели на 1 240\.$/.test(s), 'свой рейтинг: ' + s);
   s = g('30 000', { standing: null }); check(/^Цель — рейтинг 30 000, запас 135\. /.test(s), 'свой рейтинг без модуля мест: ' + s);
-  s = g('', { standing: null }); check(/^Место неизвестно, цель топ-100\. Все светлые сразу: −287\. Весь список: −1 375\. До/.test(s), 'места нет: ' + s);
+  s = g('', { standing: null }); check(/^Место неизвестно, цель топ-100\. До .*Все сразу: −287\. .*Весь список: −1 375\.$/.test(s), 'места нет: ' + s);
   s = g('', { standing: 'сбой' }); check(/^Место неизвестно/.test(s), 'модуль упал — место неизвестно');
   s = g('', { standing: undefined }); check(/^Место неизвестно/.test(s), 'модуля нет');
   const old = { place: 84, below: 300, at: Date.parse('2026-12-18T22:00:00Z'), cut: CUTS };
   check(/^Место неизвестно/.test(g('', { standing: old })), 'чтение старше 7 дней');
   check(/^Место неизвестно/.test(g('', { at: '2027-01-02T10:00:00.000Z', standing: Object.assign({}, old, { at: Date.parse('2026-12-31T22:00:00Z') }) })), 'чтение прошлого сезона');
   s = g('', { standing: Object.assign({}, old, { at: Date.parse('2026-12-25T20:00:00Z'), cut: {} }) }); check(/^Место 84, цель топ-100, граница неизвестна\. /.test(s), 'место есть, границы нет: ' + s);
+  s = g('', { standing: Object.assign({}, old, { at: Date.parse('2026-12-25T13:57:00Z'), cut: null }) }); check(/^Место 84, цель топ-100, запас станет известен после вечера полковых\. /.test(s) && !/вылет/.test(s), 'место прочитано без границ: ' + s);
   s = g('', { standing: Object.assign({}, old, { at: Date.parse('2026-12-25T20:00:00Z'), place: null }) }); check(/^Место ниже 300-го, цель топ-100/.test(s), 'ниже глубины чтения');
-  s = g('', { standing: Object.assign({}, old, { at: Date.parse('2026-12-25T20:00:00Z'), cut: { 100: 30135 - 1375 } }) }); check(/запас 1 375 .*Весь список: −1 375\. /.test(s), 'потеря равна запасу — ещё не вылет');
-  ['7', '999', 'топ', '-5'].forEach(v => { const w = world({ cfg: { kick_sqb_target: v } }); check(/цель топ-100/.test(w.block().guide[1]) && w.said(/kick_sqb_target в Config/), '«' + v + '» — предупреждение и топ-100'); });
+  s = g('', { standing: Object.assign({}, old, { at: Date.parse('2026-12-25T20:00:00Z'), cut: { 100: 30135 - 1375 } }) }); check(/запас 1 375 .*Весь список: −1 375\.$/.test(s), 'потеря равна запасу — ещё не вылет');
+  ['7', '999', 'топ', '-5'].forEach(v => { const w = world({ cfg: { kick_sqb_target: v } }); check(/цель топ-100/.test(w.block().guide[0]) && w.said(/kick_sqb_target в Config/), '«' + v + '» — предупреждение и топ-100'); });
   check(!world({}).said(/kick_sqb_target в Config/), 'пустая цель предупреждения не даёт');
 }
 
@@ -161,7 +171,7 @@ console.log('\n== что пишут в Config');
   ['31,000', '31 000', '31\u00a0000', '31.000', '31000', 31000].forEach(v => check(goal(v) === '|31000|', '«' + v + '» — рейтинг 31 000: ' + goal(v)));
   ['топ-31000', 'топ-7', '3,1', '31', '31 00', 'первая сотня'].forEach(v => check(goal(v) === '100||' + v, '«' + v + '» не понято: ' + goal(v)));
   const g = world({ cfg: { kick_sqb_target: 'первая сотня' } }).block().guide;
-  check(g.length === 3 && g[2] === '⚠️ Цель в Config не понята: «первая сотня». Взят топ-100.', 'предупреждение в инструкции: ' + g[2]);
+  check(g.length === 5 && g[1] === '⚠️ Цель в Config не понята: «первая сотня». Взят топ-100.', 'предупреждение в инструкции: ' + g[1]);
   const weeks = v => { const s = read({ kick_sqb_weeks: v }); return [s.weeks, s.w.said(/kick_sqb_weeks в Config/)].join(); };
   ['5 недель', '5 нед.', '5', 5].forEach(v => check(weeks(v) === '5,false', 'недели «' + v + '»: ' + weeks(v)));
   check(weeks('3 недели') === '3,false' && weeks('2,5') === '2.5,false' && weeks(0) === '0,false' && weeks('') === '3,false', '«3 недели», 2,5, 0 и пусто — без предупреждения');
@@ -175,7 +185,7 @@ console.log('\n== сбой расчёта');
   let err = null; try { w.rebuild(); } catch (e) { err = e; }
   const b = w.block(), c = w.cache();
   check(!err && Object.keys(b.rows).length === 11 && !b.guide.length && b.head === 'Тренд' && w.said(/kickSqbPrices_: .*поломка/), 'цена упала после расчёта — кик-лист собран, сбой в журнале');
-  check(Object.values(b.rows).every(r => !/⚔️|⬛/.test(r[15]) && w.S.cell(r.row, 1).background === '#ffebee') && c.players.every(p => !p.dark && !p.sqb) && !c.guide.length, 'половины нового вида нет ни в Report, ни в кэше Discord');
+  check(Object.values(b.rows).every(r => !/⚔️|🛡️|без потерь/.test(r[15]) && w.S.cell(r.row, 1).background === '#ffebee') && c.players.every(p => !p.dark && !p.sqb) && !c.guide.length, 'половины нового вида нет ни в Report, ни в кэше Discord');
 }
 
 console.log('\n== рейтинг полка');
@@ -183,8 +193,8 @@ console.log('\n== рейтинг полка');
   const w = world({ page: 0 });
   w.run(`CLAN_PAGE_META_ = { rating: 30135 }; writeToSnapshots_(ss, LIST.map(function (p) { return { nick: p.nick, totalActivity: 100, role: 'Private', joinDate: '01.06.2026', clanRating: p.r }; }), new Date('2026-12-25T22:07:00Z'))`);
   w.rebuild();
-  check(/запас 1 132 /.test(w.block().guide[1]), 'снимок сам сохраняет рейтинг со страницы: ' + w.p.gas.state.props.get('WT_CLAN_RATING'));
-  const g = o => world(o).block().guide[1];
+  check(/запас 1 132 /.test(w.block().guide[0]), 'снимок сам сохраняет рейтинг со страницы: ' + w.p.gas.state.props.get('WT_CLAN_RATING'));
+  const g = o => world(o).block().guide[0];
   check(/запас 1 101 /.test(g({ page: 0 })), 'страницы нет — по формуле: 30 104');
   check(/запас 1 101 /.test(g({ page: 99999, pageTs: '2026-12-24T22:00:00.000Z' })), 'рейтинг другого снимка не берётся');
   check(/запас 1 132 /.test(g({ cfg: { sqb_clan_rating: 11111 } })), 'старый sqb_clan_rating не участвует');
@@ -197,19 +207,19 @@ console.log('\n== рейтинг полка');
 console.log('\n== рейтинги нулевые, пустые, новичок, отпуск');
 {
   let w = world({ zero: true }), b = w.block();
-  check(!b.guide.length && b.head === 'Тренд' && Object.values(b.rows).every(r => !/⚔️|−/.test(r[15])) && Object.keys(b.rows).length === 11, 'все нули — без цены и инструкции');
+  check(!b.guide.length && b.head === 'Тренд' && Object.values(b.rows).every(r => !/⚔️|−|без потерь/.test(r[15])) && Object.keys(b.rows).length === 11, 'все нули — без цены и инструкции');
   w = world({ kicks: KICKS.concat([['E', 0, 0, 0, '']]) }); b = w.block();
-  check(cost(b, 'E') === 'рейтинг неизвестен' && w.S.cell(b.rows.E.row, 1).background === '#ffebee', 'пустой рейтинг назван');
+  check(cost(b, 'E') === 'рейтинг неизвестен' && w.S.cell(b.rows.E.row, 1).background === '#fff3e0' && /Без потерь: 2\..*Дёшево: 6\./.test(whole(b)), 'пустой рейтинг назван и не посчитан как «без потерь»');
   const nk = [['New', 0, 0, 0, 40, 66], ['New0', 0, 0, 0, 0, 66]];
   w = world({ kicks: KICKS.concat(nk) }); b = w.block();
   check(cost(b, 'New') === '−2 · ⚔️ давно · 🆕 вступил в цикле 66, обычных боёв нет, полковые есть', cost(b, 'New'));
-  check(cost(b, 'New0') === '🆕 вступил в цикле 66, боёв нет', cost(b, 'New0'));
+  check(cost(b, 'New0') === 'без потерь · 🆕 вступил в цикле 66, боёв нет', cost(b, 'New0'));
   w = world({}); w.players.filter(p => p.nick === 'K6')[0].vac = true; w.setPlayers(w.players); w.rebuild(); b = w.block();
-  check(!b.rows.K6 && cost(b, 'K2') === '⬛ −179 · ⚔️ давно', 'отпускник не в списке, но в рейтинге полка остаётся');
+  check(!b.rows.K6 && cost(b, 'K2') === '🛡️ −179 · ⚔️ давно', 'отпускник не в списке, но в рейтинге полка остаётся');
   w.players.forEach(p => { if (p.nick === 'K2' || p.nick === 'K3') p.pend = true; }); w.setPlayers(w.players); w.rebuild(); b = w.block();
-  check(w.S.cell(b.rows.K2.row, 11).fontColor === '#90caf9' && w.S.cell(b.rows.K2.row, 11).fontStyle === 'italic' && w.S.cell(b.rows.K3.row, 11).fontColor === '#3f51b5', 'мнимые: светло-синие на тёмном, прежние на светлом');
+  check(w.S.cell(b.rows.K2.row, 11).fontColor === '#8c96cf' && w.S.cell(b.rows.K2.row, 11).fontStyle === 'italic' && w.S.cell(b.rows.K3.row, 11).fontColor === '#3f51b5', 'мнимые: приглушены на бледной строке, прежние на остальных');
   const few = world({ n: 3, kicks: KICKS.slice(1, 3) }).block();
-  check(cost(few, 'K2') === '⬛ −1 432 · ⚔️ давно', 'меньше 20 игроков — цена равна личному рейтингу: ' + cost(few, 'K2'));
+  check(cost(few, 'K2') === '🛡️ −1 432 · ⚔️ давно', 'меньше 20 игроков — цена равна личному рейтингу: ' + cost(few, 'K2'));
 }
 
 console.log('\n== чтения листов');
@@ -229,19 +239,19 @@ console.log('\n== Discord');
   w.X.C = cache;
   const text = () => JSON.parse(w.run(`JSON.stringify(discordKickLines_(ss, C, new Date('2026-12-25T22:30:00Z')))`));
   let l = text();
-  check(w.block().guide.every(g => l.includes(g)), 'инструкция та же, что в Report');
+  check(w.block().guide.every(g => l.indexOf(g) > l.findIndex(x => /^11\. /.test(x))), 'легенда та же, что в Report, и тоже под списком');
   const line = n => l.find(x => x.includes('`' + n + '`'));
-  check(/^\d+\. ⬛ .*`K2` — два нуля подряд · K\.эфф 20% · пр: 360\/0\/0 · −179 · ⚔️ пр-3$/.test(line('K2')), line('K2'));
-  check(!/⬛/.test(line('K3')) && / · −66 · ⚔️ давно$/.test(line('K3')) && /пр: 360\/15\/0$/.test(line('K1')), line('K3') + ' | ' + line('K1'));
+  check(/^\d+\. 🛡️ .*`K2` — два нуля подряд · K\.эфф 20% · пр: 360\/0\/0 · −179 · ⚔️ пр-3$/.test(line('K2')), line('K2'));
+  check(!/🛡️/.test(line('K3')) && / · −66 · ⚔️ давно$/.test(line('K3')) && /пр: 360\/15\/0 · без потерь$/.test(line('K1')) && /^2\. /.test(line('K1')) && / · ⚔️ последние полковые$/.test(l.join('\n').trim()), line('K3') + ' | ' + line('K1'));
   check(/новичок: обычных боёв нет, полковые есть/.test(line('New')), line('New'));
   delete cache.guide; cache.players.forEach(p => { delete p.dark; delete p.sqb; delete p.sqbPlays; });
   l = text();
-  check(l.length > 12 && !l.some(x => /undefined|⬛|⚔️/.test(x)) && /новичок без боёв/.test(line('New')), 'кэш прежней версии отправляется');
+  check(l.length > 12 && !l.some(x => /undefined|🛡️|⚔️/.test(x)) && /новичок без боёв/.test(line('New')), 'кэш прежней версии отправляется');
   const many = Array.from({ length: 90 }, (_, i) => ['Длинный_ник_№' + i, 0, 0, 0, 900]);
   const big = world({ kicks: many, n: 5 }), raw = big.p.gas.state.props.get('DISCORD_KICK_CACHE'), c = JSON.parse(raw);
   check(Buffer.byteLength(raw) <= 9000 && c.truncated > 0 && c.truncated + c.players.length === 90 && c.guide.length === 2, 'длинный список обрезан по байтам: ' + Buffer.byteLength(raw) + ', осталось ' + c.players.length);
   const off = world({ cfg: { module_discord: false } });
-  check(off.block().guide.length === 2 && !off.p.gas.state.props.has('DISCORD_KICK_CACHE'), 'Discord выключен — Report с ценами работает');
+  check(off.block().guide.length === 4 && !off.p.gas.state.props.has('DISCORD_KICK_CACHE'), 'Discord выключен — Report с ценами работает');
 }
 
 console.log('\n' + (failed ? 'ПРОВАЛОВ: ' + failed : 'ВСЕ ПРОВЕРКИ ПРОШЛИ'));

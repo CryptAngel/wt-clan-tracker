@@ -428,6 +428,7 @@ function initDetailLayout_(sheet) {
 //                            топов, { place, below, at, cut } или null. place —
 //                            место, null — ниже места below; at — мс чтения; cut —
 //                            {топ: рейтинг, который надо превышать, чтобы быть в нём}
+//                            или null — место есть, границы ещё не читались
 //   postSeasonSchedule, notifyAdmins(text) — отправка расписания и сообщения
 //                            админам (их даёт Discord)
 //   onSnapshot(ss)         — после записи снимка клана
@@ -1946,6 +1947,15 @@ function squadronCell_(nick, stats, ratings, currentCycle) {
 
 // ── Кик-лист: во что обойдётся кик рейтингу полка ───────────────────────
 
+// Чем ярче строка, тем безболезненнее кик. Дорогие бледные: взгляд должен их
+// пропускать, а не цепляться за них.
+const KICK_LOOK = {
+  free:  { bg: '#ffcdd2', fg: '#000000' },
+  cheap: { bg: '#fff3e0', fg: '#000000' },
+  dear:  { bg: '#fafafa', fg: '#808080' },
+  none:  { bg: '#ffebee', fg: '#000000' },   // цены не посчитаны
+};
+
 // Настройки кик-листа из ⚙️ Config; пусто или непонятно — дефолт из CONFIG.
 // Офицеры пишут и «топ-50», «31 000», «3 недели»: очевидное понимаем. targetBad —
 // непонятая цель: о ней скажет сама инструкция, журнал офицер не читает.
@@ -2001,8 +2011,9 @@ function clanRatingAt_(ts, formula) {
 }
 
 // Дописывает кандидатам kickCost (число | null — рейтинг 0 или неизвестен), kickDark,
-// kickSqb («−179 · ⚔️ пр-3» | '') и возвращает строки инструкции; пусто — о цене
-// говорить не о чем. Всё — на время снимка ts: рейтинги, срок и место сравнимы.
+// kickSqb («−179 · ⚔️ пр-3» | 'без потерь' | '') и kickGroup, раскладывает их по группам
+// и возвращает строки инструкции [{ group, text }]; пусто — о цене говорить не о чем,
+// порядок прежний. Всё — на время снимка ts: рейтинги, срок и место сравнимы.
 // Групповая потеря считается сразу: на место каждого ушедшего из двадцатки
 // встаёт следующий, и цены по одному не складываются.
 function kickSqbPrices_(players, kicks, snaps, currentCycle, ts, cfg) {
@@ -2021,7 +2032,7 @@ function kickSqbPrices_(players, kicks, snaps, currentCycle, ts, cfg) {
   kicks.forEach(function (p) { if (p.rating > 0) own[p.nick] = []; });
   snaps.forEach(function (r) { if (own[r[SC.NICK]]) own[r[SC.NICK]].push(r); });
   kicks.forEach(function (p) {
-    p.kickCost = null; p.kickDark = false; p.kickSqb = '';
+    p.kickCost = null; p.kickDark = false; p.kickSqb = ''; p.kickGroup = '';
     if (p.rating === null) { p.kickSqb = 'рейтинг неизвестен'; return; }
     if (!(p.rating > 0)) return;
     p.kickCost = loss([p]);
@@ -2034,8 +2045,15 @@ function kickSqbPrices_(players, kicks, snaps, currentCycle, ts, cfg) {
 
   const priced = kicks.filter(function (p) { return p.kickCost !== null; });
   if (!priced.length) return [];
-  const dark = priced.filter(function (p) { return p.kickDark; });
-  const sample = priced.slice().sort(function (a, b) { return b.kickCost - a.kickCost; })[0];
+  const dear = priced.filter(function (p) { return p.kickDark; }), cheap = priced.filter(function (p) { return !p.kickDark; });
+  const free = kicks.filter(function (p) { return p.rating !== null && !(p.rating > 0); });
+  free.forEach(function (p) { p.kickSqb = 'без потерь'; });
+  // Сверху те, чей кик полку ничего не стоит; внутри группы — самые неактивные.
+  kicks.forEach(function (p) { p.kickGroup = p.kickDark ? 'dear' : p.kickSqb === 'без потерь' ? 'free' : 'cheap'; });
+  const rank = { free: 0, cheap: 1, dear: 2 };
+  kicks.sort(function (a, b) {
+    return rank[a.kickGroup] - rank[b.kickGroup] || a.keff - b.keff || (a.kickCost || 0) - (b.kickCost || 0);
+  });
 
   const st = clanStanding_(nowMs), cut = cfg.rating !== null ? cfg.rating : st && st.cut && st.cut[cfg.top];
   const spare = cut > 0 ? clanRatingAt_(ts, all) - cut : null;
@@ -2045,26 +2063,25 @@ function kickSqbPrices_(players, kicks, snaps, currentCycle, ts, cfg) {
   if (spare !== null) {
     where += spare >= 0 ? ', запас ' + groupDigits_(spare) : ', ниже цели на ' + groupDigits_(-spare);
     if (cfg.rating === null) where += ' (граница на ' + Utilities.formatDate(new Date(st.at), 'UTC', 'dd.MM HH:mm') + ' UTC)';
-  } else if (st) where += ', граница неизвестна';
+  } else if (st) {
+    // Границы читаются вместе с местами в начале и в конце вечера полковых.
+    where += st.cut ? ', граница неизвестна' : ', запас станет известен после вечера полковых';
+  }
 
   // Полк уже ниже цели — выпадать неоткуда.
   const verdict = function (n) {
     if (spare === null || spare < 0 || n <= spare) return '';
     return cfg.rating !== null ? ', ниже цели на ' + groupDigits_(n - spare) : ', вылет из топ-' + cfg.top;
   };
-  const group = function (label, list) { const n = loss(list); return label + ': ' + minus(n) + verdict(n) + '.'; };
+  const total = function (label, list) { const n = loss(list); return label + ': ' + minus(n) + verdict(n) + '.'; };
   const days = Math.floor((season.to - nowMs) / 86400000);
-  return [
-    '«' + minus(sample.kickCost) + '» — сколько рейтинга потеряет полк, если кикнуть игрока сейчас. ' +
-      (dark.length ? '⬛ — потеря от ' + groupDigits_(cfg.cost) + '. ' : '') +
-      '«⚔️ ' + sample.kickFought + '» — когда он последний раз играл полковые.',
-    [where + '.',
-     dark.length && dark.length < priced.length ? group('Все светлые сразу', kicks.filter(function (p) { return !p.kickDark; })) : '',
-     group('Весь список', kicks),
-     days > 0 ? 'До конца сезона ' + daysText_(days) + '.' : 'Сегодня последний день сезона.',
-     'Решает офицер.'].filter(String).join(' '),
-    cfg.targetBad ? '⚠️ Цель в Config не понята: «' + cfg.targetBad + '». Взят топ-' + cfg.top + '.' : '',
-  ].filter(String);
+  const line = function (group, text) { return { group: group, text: text }; };
+  const out = [line('', where + '. ' + (days > 0 ? 'До конца сезона ' + daysText_(days) + '.' : 'Сегодня последний день сезона.') + ' Решает офицер.')];
+  if (cfg.targetBad) out.push(line('', '⚠️ Цель в Config не понята: «' + cfg.targetBad + '». Взят топ-' + cfg.top + '.'));
+  if (free.length) out.push(line('free', 'Без потерь: ' + free.length + '. Рейтинга полковых у них нет, полк ничего не теряет.'));
+  if (cheap.length) out.push(line('cheap', (late && cfg.cost > 0 ? 'Дёшево: ' : 'С потерей рейтинга: ') + cheap.length + '. ' + total('Все сразу', cheap)));
+  if (dear.length) out.push(line('dear', '🛡️ Дорого: ' + dear.length + '. Каждый — от −' + groupDigits_(cfg.cost) + '. ' + total('Весь список', kicks)));
+  return out;
 }
 
 function rebuildReport_(ss, historyByNick) {
@@ -2514,7 +2531,7 @@ function rebuildReport_(ss, historyByNick) {
   try { kickGuide = kickSqbPrices_(players, kicks, allSnaps, currentCycle, latestTs, kickCfg); }
   catch (e) {
     log_('kickSqbPrices_: ' + e);
-    kicks.forEach(function (p) { p.kickDark = false; p.kickSqb = ''; });
+    kicks.forEach(function (p) { p.kickDark = false; p.kickSqb = ''; p.kickGroup = ''; });
   }
 
   // Discord получает ровно этот список, а не пересчитывает свой: сообщение
@@ -2522,7 +2539,7 @@ function rebuildReport_(ss, historyByNick) {
   if (wtModuleOn_('discord')) {
     try {
       discordStoreKickList_({
-        cycle: currentCycle, snapTs: latestTs, threshold: KICK_KEFF_THRESHOLD_, guide: kickGuide,
+        cycle: currentCycle, snapTs: latestTs, threshold: KICK_KEFF_THRESHOLD_, guide: kickGuide.map(function (l) { return l.text; }),
         players: kicks.map(function (p) {
           const al = alogMap[p.nick];
           const rb = al ? decodeReplayBattlesSafe_(al[AL.REPLAY_BATTLES]) : {};
@@ -2555,30 +2572,36 @@ function rebuildReport_(ss, historyByNick) {
     .setFontColor('#ffffff').setFontWeight('bold');
 
   if (kicks.length > 0) {
-    // Инструкция не объединяется: длинный текст и так виден поверх пустых
-    // соседних ячеек, а лишнее объединение пришлось бы снимать.
-    const kickTop = kickRow + 1 + kickGuide.length;   // строка шапки, игроки — под ней
+    const kickTop = kickRow + 1;   // строка шапки, игроки — под ней
     if (kickGuide.length) {
-      repSh.getRange(kickRow + 1, 1, kickGuide.length, HDR.length).setBackground('#fff8e1').setNumberFormat('@');
-      repSh.getRange(kickRow + 1, 1, kickGuide.length, 1).setHorizontalAlignment('left')
-        .setWrapStrategy(SpreadsheetApp.WrapStrategy.OVERFLOW).setValues(kickGuide.map(function (l) { return [l]; }));
+      // Легенда под списком, через пустую строку: каждая строка окрашена как её группа.
+      // Она не объединяется: длинный текст и так виден поверх пустых соседних
+      // ячеек, а лишнее объединение пришлось бы снимать.
+      const guideTop = kickTop + kicks.length + 2;
+      kickGuide.forEach(function (l, i) {
+        const look = KICK_LOOK[l.group] || { bg: '#ffffff', fg: '#000000' };
+        repSh.getRange(guideTop + i, 1, 1, HDR.length).setNumberFormat('@').setBackground(look.bg).setFontColor(look.fg);
+      });
+      repSh.getRange(guideTop, 1, kickGuide.length, 1).setHorizontalAlignment('left')
+        .setWrapStrategy(SpreadsheetApp.WrapStrategy.OVERFLOW).setValues(kickGuide.map(function (l) { return [l.text]; }));
     }
     const KICK_HDR = ['#','Роль','D','Ник','Вступил','Цикл.','Total','Ср/ц','пр-3','пр-2','пр-1','K.эфф','Бои','Полковые','Онлайн',
-                      kickGuide.length ? 'Цена кика · полковые' : 'Тренд'];
+                      kickGuide.length ? 'Цена · ⚔️ последние полковые' : 'Тренд'];
     repSh.getRange(kickTop, 1, 1, KICK_HDR.length)
       .setValues([KICK_HDR])
       .setFontWeight('bold');
 
     kicks.forEach((p, i) => {
-      // Рейтинг 0 — цены нет, вместо неё тренд. У новичка тренд считать не из
+      // Рейтинг 0 — терять нечего, рядом тренд. У новичка тренд считать не из
       // чего — вместо него причина попадания.
       // Прочерк по боям виден прямо в строке: если Replay просто не отработал,
       // это будет заметно по тому, что пусто у ВСЕХ, а не у одного.
-      const price = p.kickSqb ? (p.kickDark ? '⬛ ' : '') + p.kickSqb : '';
+      const price = p.kickSqb ? (p.kickDark ? '🛡️ ' : '') + p.kickSqb : '';
       const why = p.newcomerNoShow
         ? '🆕 вступил в цикле ' + p.startCycle + (p.rating > 0 ? ', обычных боёв нет, полковые есть' : ', боёв нет')
         : '';
-      const last = [price, why].filter(String).join(' · ') || calcTrend_(p.c3, p.c2, p.c1, p.c0);
+      const last = [price, why || (p.kickSqb && p.kickGroup !== 'free' ? '' : calcTrend_(p.c3, p.c2, p.c1, p.c0))].filter(String).join(' · ');
+      const look = KICK_LOOK[p.kickGroup] || KICK_LOOK.none;
 
       repSh.getRange(kickTop+1+i, 12, 1, 4).setNumberFormat('@'); // K.эфф, Бои, Полковые, Онлайн
       repSh.getRange(kickTop+1+i, 6, 1, 1).setNumberFormat('@');  // Цикл.
@@ -2603,8 +2626,8 @@ function rebuildReport_(ss, historyByNick) {
           last,
         ]])
         .setNumberFormat('@')
-        .setBackground(p.kickDark ? '#404040' : '#ffebee')
-        .setFontColor(p.kickDark ? '#ffffff' : '#000000');
+        .setBackground(look.bg)
+        .setFontColor(look.fg);
     });
 
     // Та же картинка, что в основной таблице: кик-лист читают вместо неё,
@@ -2623,8 +2646,8 @@ function rebuildReport_(ss, historyByNick) {
     // девается, но число, на котором она держится, читается как прикидка.
     // Без этого офицер видит «пр-2 = 60» и считает, что человек играл, тогда
     // как 60 — это четыре боя × 15, взятые с потолка.
-    // На тёмной строке синий не читается — там он светлый.
-    [[false, '#3f51b5'], [true, '#90caf9']].forEach(function (x) {
+    // На бледной строке яркий синий спорил бы с серым текстом — там он приглушён.
+    [[false, '#3f51b5'], [true, '#8c96cf']].forEach(function (x) {
       const a1 = [];
       kicks.forEach(function (p, i) {
         const row = kickTop + 1 + i;
@@ -4372,9 +4395,9 @@ function configSettings_() {
                                CONFIG.CYCLE_ANCHOR.toISOString()],
     ['goal_target',            'Цель полка за цикл, очков. Пусто — ' + CONFIG.GOAL_TARGET + ' из кода.', CONFIG.GOAL_TARGET],
     ['kick_keff_threshold',    'Порог K.эфф для кик-листа: 0.24 = 24%. Пусто — ' + CONFIG.KICK_KEFF_THRESHOLD + ' из кода.'],
-    ['kick_sqb_cost',          'Кик-лист: строка становится тёмной (⬛), если кик отнимет у полка столько рейтинга ' +
-                               'полковых или больше. 0 — не затемнять. Пусто — ' + CONFIG.KICK_SQB_COST + '.', CONFIG.KICK_SQB_COST],
-    ['kick_sqb_weeks',         'Кик-лист: за сколько недель до конца сезона полковых начинать затемнять строки. ' +
+    ['kick_sqb_cost',          'Кик-лист: игрок в группе «Дорого» (бледная строка, 🛡️), если кик отнимет у полка столько рейтинга ' +
+                               'полковых или больше. 0 — группы нет. Пусто — ' + CONFIG.KICK_SQB_COST + '.', CONFIG.KICK_SQB_COST],
+    ['kick_sqb_weeks',         'Кик-лист: за сколько недель до конца сезона полковых включать группу «Дорого». ' +
                                '9 — весь сезон, 0 — никогда. Цена кика видна всегда. Пусто — ' + CONFIG.KICK_SQB_WEEKS + '.', CONFIG.KICK_SQB_WEEKS],
     ['kick_sqb_target',        'Кик-лист: какое место или рейтинг полк хочет удержать. Место: ' + CONFIG.KICK_SQB_TOPS.join(', ') +
                                '. Рейтинг полка: число от 1000, например 30000. Пусто — топ-' + CONFIG.KICK_SQB_TARGET + '.', ''],

@@ -31,8 +31,8 @@ quiet, and who is a kick candidate.
   a sparkline, and a **kick candidates** block (two zero cycles in a row or
   low K.eff for players with at least two completed cycles, or a newcomer with
   no sign of play; vacation-flagged players are never listed). Each candidate shows how
-  much squadron rating the squadron would lose by kicking them now; late in the season
-  costly rows are dark, and the officer decides. View toggles: squadron players only, senior ranks (everyone but Privates), by last online, reset.
+  much squadron rating the squadron would lose by kicking them now; painless kicks
+  come first and costly ones are greyed out at the bottom; the officer decides. View toggles: squadron players only, senior ranks (everyone but Privates), by last online, reset.
 - **👤 Player Detail** — per-player history, vacation flag (excludes from the
   kick list).
 - **📋 Points Review** — cycles the engine could not measure, for an officer to

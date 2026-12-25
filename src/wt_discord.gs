@@ -1,6 +1,6 @@
 // Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
 // Настройки доступа и публикаций — docs/discord.md.
-const DISCORD_VERSION = '4.2.14';
+const DISCORD_VERSION = '4.2.15';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -1209,7 +1209,6 @@ function discordKickLines_(ss, cache, now) {
     return lines;
   }
   // Полей guide, dark, sqb нет в кэше, собранном до 4.2.27: строки уходят без них.
-  if (cache.guide && cache.guide.length) lines.push(...cache.guide, '');
 
   players.forEach(function (p, i) {
     const st = discordStatusFor_(badges, p.uid, p.nick);
@@ -1218,7 +1217,7 @@ function discordKickLines_(ss, cache, now) {
     const why = p.newcomer ? (p.sqbPlays ? '🆕 новичок: обычных боёв нет, полковые есть' : '🆕 новичок без боёв')
               : p.onZeros  ? 'два нуля подряд'
               : 'K.эфф ниже порога';
-    lines.push((i + 1) + '. ' + (p.dark ? '⬛ ' : '') + (DISCORD.BADGE[st] || '') + ' ' + who +
+    lines.push((i + 1) + '. ' + (p.dark ? '🛡️ ' : '') + (DISCORD.BADGE[st] || '') + ' ' + who +
       ' — ' + why + ' · K.эфф ' + pct(p.keff) +
       ' · пр: ' + cell(p.c2) + '/' + cell(p.c1) + '/' + cell(p.c0) +
       (p.sqb ? ' · ' + p.sqb : '') +
@@ -1226,11 +1225,13 @@ function discordKickLines_(ss, cache, now) {
       (p.pending ? ' · _есть мнимые значения_' : ''));
   });
   if (cache.truncated) lines.push('…и ещё ' + cache.truncated + ' — полный список в Report.');
+  if (cache.guide && cache.guide.length) lines.push('', ...cache.guide);
 
   const newcomers = players.filter(function (p) { return p.newcomer; }).length;
   lines.push('');
   lines.push(DISCORD.BADGE.ok + ' в Discord · ' + DISCORD.BADGE.mismatch + ' имя не совпадает · ' +
-             DISCORD.BADGE.left + ' ушёл · ' + DISCORD.BADGE.none + ' нет в Discord');
+             DISCORD.BADGE.left + ' ушёл · ' + DISCORD.BADGE.none + ' нет в Discord' +
+             (players.some(function (p) { return /⚔️/.test(p.sqb || ''); }) ? ' · ⚔️ последние полковые' : ''));
   if (newcomers >= DISCORD.NEWCOMER_WARN)
     lines.push('⚠️ Новичков без боёв: ' + newcomers + ' — возможно, протухли куки Replay.');
   return lines;
