@@ -7,13 +7,15 @@
 //   manual    — {цикл: очки} офицера: участвует в вычитании и выборе адреса;
 //   joinCycle — цикл вступления: более ранние бои полку очков не дали;
 //   settled   — total последнего снимка уже учитывает вход, который доказан
-//               боями последнего цикла (pointsLedgerSettled_).
-function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joinCycle, settled) {
+//               боями последнего цикла (pointsLedgerSettled_);
+//   rated     — {цикл: мс} из pointsLedgerRated_: бой полковых, даже если
+//               Replay его не видел.
+function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joinCycle, settled, rated) {
   const N = POINTS_HISTORY_CYCLES, MAX = CONFIG.MAX_PER_CYCLE;
   const fc = buildFloorCeil_(playerSnaps);
   const cycles = Object.keys(fc).map(Number).filter(function (c) { return c <= currentCycle; })
     .sort(function (a, b) { return a - b; });
-  const seen = replaySeen || {}, man = manual || {}, join = joinCycle || 0;
+  const seen = replaySeen || {}, sqb = rated || {}, man = manual || {}, join = joinCycle || 0;
   const lots = [], notes = [];
   const out = { history: {}, statusMap: {}, methodMap: {}, reviewItems: [], lots: lots, notes: notes };
   if (!cycles.length) return out;
@@ -22,23 +24,25 @@ function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joi
   let opening = fc[first].floor;             // набрано до наблюдений: сумма есть, адресов нет
   let login = Math.max(first - 1, join);     // последний доказанный заход
   let proven = opening === 0 && join >= first - 1;
+  // Только по Replay: рейтинг ловит одни полковые и не доказывает, что Replay уже вёлся.
   const replayFrom = Object.keys(seen).map(Number).filter(function (k) { return seen[k] > 0; })
     .reduce(function (a, b) { return Math.min(a, b); }, Infinity);
 
+  function fought(k) { return seen[k] > 0 || !!sqb[k]; }
   function at(k) { return lots.filter(function (l) { return l.k === k; })[0] || null; }
   function due(k) { return man[k] !== undefined ? man[k] : (at(k) || { amt: 0 }).amt; }
   function note(kind, cycle, extra) { notes.push(Object.assign({ kind: kind, cycle: cycle }, extra)); }
 
-  // Адрес: последний цикл с доказанным заходом — бой по Replay либо прошлое
-  // вливание. Будь заход позже, он сам провёл бы эти очки.
+  // Адрес: последний цикл с доказанным заходом — бой (Replay или рейтинг
+  // полковых) либо прошлое вливание. Будь заход позже, он сам провёл бы эти очки.
   function address(lo, hi, amt) {
     const ok = [];
     for (let k = hi; k >= lo; k--) if (!at(k) && (man[k] === undefined || man[k] === amt)) ok.push(k);
     if (!ok.length) return null;
     const exact = ok.filter(function (k) { return man[k] === amt; })[0];
     if (exact !== undefined) return { k: exact, sure: true };
-    const fought = ok.filter(function (k) { return seen[k] > 0; })[0];
-    if (fought !== undefined) return { k: fought, sure: true };
+    const played = ok.filter(fought)[0];
+    if (played !== undefined) return { k: played, sure: true };
     return { k: proven ? ok[ok.length - 1] : ok[0], sure: ok.length === 1 };
   }
 
@@ -89,10 +93,10 @@ function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joi
 
     // Выпало меньше: лот лежал не в e, либо игрок зашёл до первого снимка.
     let played = c - 1 < replayFrom;         // Replay ещё не вёлся — улик нет
-    for (let k = Math.max(login, e + 1); k < c; k++) if (seen[k] > 0) played = true;
+    for (let k = Math.max(login, e + 1); k < c; k++) if (fought(k)) played = true;
     if (l && !l.sure && (l.amt === r || (J === 0 && l.amt < r)) && (J > 0 || !played || r > MAX)) {
       let to = null;
-      for (let k = l.hi; k > e; k--) if (!at(k) && (to === null || (seen[k] > 0 && !seen[to]))) to = k;
+      for (let k = l.hi; k > e; k--) if (!at(k) && (to === null || (fought(k) && !fought(to)))) to = k;
       if (to !== null) {
         note('later', to, { from: e, amt: l.amt });
         l.k = to; l.lo = e + 1; l.sure = l.lo === l.hi; r -= l.amt;
@@ -123,17 +127,25 @@ function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joi
     if (!l.sure && !l.split && (recent(l.k) || recent(l.hi))) out.reviewItems.push({
       cycle: l.k, status: PS_ESTIMATED, deltaTotal: l.amt, suggested: l.amt, replayConfirmed: false,
       reason: 'Адрес предположительный: вливание ' + l.amt + ' пришло в цикле ' + l.post +
-              ', принадлежит одному из циклов ' + l.lo + '–' + l.hi + ', боёв Replay там не видит.',
+              ', принадлежит одному из циклов ' + l.lo + '–' + l.hi + ', боёв там не видно.',
       resolution: 'needs-game-data' });
   });
   // Не проведено: бои после последнего вливания есть, самого вливания ещё нет.
   // Ждать входа может только последний сыгранный цикл: любой более поздний бой
   // сам доказывает вход, и раз total не вырос — за прежний цикл очков не было.
   let entered = 0;
-  for (let k = first; k <= end; k++) if (seen[k] > 0 && (k < end || settled)) entered = k;
+  for (let k = first; k <= end; k++) if (fought(k) && (k < end || settled)) entered = k;
   for (let k = Math.max(login, first); k < end; k++) {
-    if (!(seen[k] > 0) || out.history[k]) continue;
+    if (!fought(k) || out.history[k]) continue;
     if (k < entered) { out.methodMap[k] = 'entered'; continue; }
+    // Рейтинг говорит, что бой был, но не сколько их: прикидывать не от чего.
+    if (!(seen[k] > 0)) {
+      out.statusMap[k] = PS_PENDING; out.methodMap[k] = 'waiting';
+      if (recent(k)) out.reviewItems.push({
+        cycle: k, status: PS_PENDING, deltaTotal: 0, suggested: '', replayConfirmed: false,
+        reason: 'Ждёт входа: рейтинг полковых менялся, значит бой был, но вливания ещё не было. Сколько очков — неизвестно.' });
+      continue;
+    }
     out.history[k] = Math.min(MAX, seen[k] * PENDING_PTS_PER_BATTLE);
     out.statusMap[k] = PS_PENDING; out.methodMap[k] = 'pending';
     if (recent(k)) out.reviewItems.push({
@@ -146,7 +158,7 @@ function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joi
     const text = {
       gap: 'Разрыв в снимках (нет цикла ' + n.cycle + '): граница не наблюдалась',
       'unknown-drop': 'Выпавшее за цикл ' + (n.cycle - N) + ' неизвестно',
-      collapse: 'Схлопывание циклов: одним заходом влилось ' + n.amt + ', разбивка по циклам неизвестна' }[n.kind];
+      collapse: 'Между вливаниями не было верного снимка: вместе вышло ' + n.amt + ', разбивка по циклам неизвестна' }[n.kind];
     if (text) out.reviewItems.push({ cycle: n.cycle, status: PS_ESTIMATED, deltaTotal: n.amt,
       suggested: Math.min(MAX, Math.max(0, n.amt)), replayConfirmed: !!seen[n.cycle], reason: text,
       resolution: n.kind === 'collapse' ? 'needs-game-data' : undefined });
@@ -154,16 +166,44 @@ function computePointsLedger_(playerSnaps, replaySeen, currentCycle, manual, joi
   return out;
 }
 
+// Смена личного рейтинга полковых между снимками одного цикла — это бой, даже
+// если Replay его пропустил. {цикл: мс первого снимка со сменой}.
+function pointsLedgerRated_(rows) {
+  const out = {};
+  wtSqbRatingMoves_(rows).forEach(function (m) { if (!m.crossed && !out[m.cycle]) out[m.cycle] = m.at; });
+  return out;
+}
+
 // Бой попадает к нам раньше, чем страница полка покажет вливание от этого входа.
-// Пока последний известный бой не старше снимка хотя бы на LEDGER_SETTLE_MS,
-// неизменный total ничего не доказывает и прикидку снимать нельзя.
+// Пока бой не старше последнего снимка хотя бы на LEDGER_SETTLE_MS, неизменный
+// total ничего не доказывает и прикидку снимать нельзя.
 const LEDGER_SETTLE_MS = 2 * 3600 * 1000;
 
-function pointsLedgerSettled_(x) {
-  const last = x.snaps[x.snaps.length - 1];
-  const battle = parseSnapTs_(x.lastSeen), snap = parseSnapTs_(last[SC.TS]);
-  if (!battle || !snap || getCycleNumber(battle) !== parseInt(last[SC.CYCLE])) return false;
-  return snap.getTime() - battle.getTime() >= LEDGER_SETTLE_MS;
+// Доказан ли вход боем текущего цикла. Бой раньше первого снимка цикла не
+// годится: окно могло ещё не сдвинуться, и начислять игре было нечего. Первый
+// снимок пишется только с уже сдвинутой страницы (snapshotStaleGate_).
+function pointsLedgerSettled_(x, rated) {
+  const last = x.snaps[x.snaps.length - 1], cycle = parseInt(last[SC.CYCLE]), snap = parseSnapTs_(last[SC.TS]);
+  if (!snap) return false;
+  const old = function (ms) { return snap.getTime() - ms >= LEDGER_SETTLE_MS; };
+  if (rated && rated[cycle] && old(rated[cycle])) return true;
+  const battle = parseSnapTs_(x.lastSeen);
+  if (!battle || getCycleNumber(battle) !== cycle || !old(battle.getTime())) return false;
+  const first = parseSnapTs_(x.snaps.filter(function (r) { return parseInt(r[SC.CYCLE]) === cycle; })[0][SC.TS]);
+  return !!first && battle.getTime() >= first.getTime();
+}
+
+// Книга по одному игроку: x — { snaps, seen, lastSeen, manual }, где snaps —
+// строки Snapshots одного членства по возрастанию времени.
+function pointsLedgerFor_(x, currentCycle) {
+  const pts = x.snaps.map(function (r) { return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0 }; })
+    .filter(function (s) { return !isNaN(s.cycle); });
+  const joined = joinDateMs_(x.snaps[x.snaps.length - 1][SC.JOIN]), rated = pointsLedgerRated_(x.snaps);
+  const led = computePointsLedger_(pts, x.seen, currentCycle, x.manual, joined === null ? 0 : getCycleNumber(new Date(joined)),
+                                   pointsLedgerSettled_(x, rated), rated);
+  Object.keys(x.manual).forEach(function (c) { led.history[c] = x.manual[c]; led.statusMap[c] = PS_MANUAL; });
+  led.pts = pts;
+  return led;
 }
 
 // Сравнение с основным расчётом. entries — { nick, snaps, seen, lastSeen, manual,
@@ -175,12 +215,7 @@ function pointsLedgerCompare_(entries, currentCycle, kickThreshold) {
   const lines = [];
   entries.forEach(function (x) {
     try {
-      const pts = x.snaps.map(function (r) { return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0 }; })
-        .filter(function (s) { return !isNaN(s.cycle); });
-      const joined = joinDateMs_(x.snaps[x.snaps.length - 1][SC.JOIN]);
-      const led = computePointsLedger_(pts, x.seen, currentCycle, x.manual, joined === null ? 0 : getCycleNumber(new Date(joined)),
-                                        pointsLedgerSettled_(x));
-      Object.keys(x.manual).forEach(function (c) { led.history[c] = x.manual[c]; led.statusMap[c] = PS_MANUAL; });
+      const led = pointsLedgerFor_(x, currentCycle), pts = led.pts;
       sum.players++;
 
       const diff = [];
@@ -214,9 +249,11 @@ const PLEDGER_ODD = {
   'less-drop': 'выпало меньше',
 };
 
-// «360», «15?» — не проведено, «31~» — адрес предположительный, «0!» — правка.
+// «360», «15?» — не проведено, «ждёт» — бой был, очков неизвестно сколько,
+// «31~» — адрес предположительный, «0!» — правка.
 function pointsLedgerCell_(res, c) {
   if (res.history[c] === undefined) return '—';
+  if (res.methodMap && res.methodMap[c] === 'waiting' && res.statusMap[c] === PS_PENDING) return 'ждёт';
   return res.history[c] + ({ [PS_PENDING]: '?', [PS_ESTIMATED]: '~', [PS_MANUAL]: '!' }[res.statusMap[c]] || '');
 }
 

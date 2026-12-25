@@ -8,7 +8,7 @@ many activity points each member earned in every 3-day cycle, and turns that
 into a report officers can act on: who carries the squadron, who has gone
 quiet, and who is a kick candidate.
 
-> Version 4.2.26. The in-sheet UI and the documentation in [`docs/`](docs/)
+> Version 4.2.27. The in-sheet UI and the documentation in [`docs/`](docs/)
 > are in Russian; code comments are mostly Russian.
 
 <!-- Screenshot: 📊 Report — main table with K.eff, battles, sparkline -->
@@ -30,8 +30,9 @@ quiet, and who is a kick candidate.
   for the last cycles, battles in the window split by mode, last seen online,
   a sparkline, and a **kick candidates** block (two zero cycles in a row or
   low K.eff for players with at least two completed cycles, or a newcomer with
-  no sign of play; vacation-flagged players are never listed). View toggles: squadron players
-  only, senior ranks (everyone but Privates), by last online, reset.
+  no sign of play; vacation-flagged players are never listed). Each candidate shows how
+  much squadron rating the squadron would lose by kicking them now; late in the season
+  costly rows are dark, and the officer decides. View toggles: squadron players only, senior ranks (everyone but Privates), by last online, reset.
 - **👤 Player Detail** — per-player history, vacation flag (excludes from the
   kick list).
 - **📋 Points Review** — cycles the engine could not measure, for an officer to

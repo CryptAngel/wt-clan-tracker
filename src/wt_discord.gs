@@ -1,6 +1,6 @@
 // Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
 // Настройки доступа и публикаций — docs/discord.md.
-const DISCORD_VERSION = '4.2.11';
+const DISCORD_VERSION = '4.2.12';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -1151,11 +1151,13 @@ function discordBadgeFor_(map, uid, nick) {
 // Report, чтобы сообщение в Discord с ним не расходилось.
 function discordStoreKickList_(data) {
   const json = JSON.stringify(data);
-  // Предел значения свойства — 9 КБ; хвост отрезается с пометкой.
+  // Предел значения свойства — 9 КБ, и считаются байты: русская буква — два.
+  // Хвост отрезается с пометкой; инструкция остаётся целиком.
+  const bytes = function (s) { return encodeURIComponent(s).replace(/%[0-9A-F]{2}/g, 'x').length; };
   let out = json;
-  if (json.length > 8500) {
+  if (bytes(json) > 8500) {
     const copy = JSON.parse(json);
-    while (JSON.stringify(copy).length > 8300 && copy.players.length) copy.players.pop();
+    while (bytes(JSON.stringify(copy)) > 8300 && copy.players.length) copy.players.pop();
     copy.truncated = data.players.length - copy.players.length;
     out = JSON.stringify(copy);
   }
@@ -1206,17 +1208,20 @@ function discordKickLines_(ss, cache, now) {
     lines.push('✅ Кандидатов нет.');
     return lines;
   }
+  // Полей guide, dark, sqb нет в кэше, собранном до 4.2.27: строки уходят без них.
+  if (cache.guide && cache.guide.length) lines.push(...cache.guide, '');
 
   players.forEach(function (p, i) {
     const st = discordStatusFor_(badges, p.uid, p.nick);
     const id = (st === 'ok' || st === 'mismatch') ? discordIdByNick_(ss, p.nick) : '';
     const who = (id ? '<@' + id + '> ' : '') + '`' + String(p.nick).replace(/`/g, 'ʹ') + '`';
-    const why = p.newcomer ? '🆕 новичок без боёв'
+    const why = p.newcomer ? (p.sqbPlays ? '🆕 новичок: обычных боёв нет, полковые есть' : '🆕 новичок без боёв')
               : p.onZeros  ? 'два нуля подряд'
               : 'K.эфф ниже порога';
-    lines.push((i + 1) + '. ' + (DISCORD.BADGE[st] || '') + ' ' + who +
+    lines.push((i + 1) + '. ' + (p.dark ? '⬛ ' : '') + (DISCORD.BADGE[st] || '') + ' ' + who +
       ' — ' + why + ' · K.эфф ' + pct(p.keff) +
       ' · пр: ' + cell(p.c2) + '/' + cell(p.c1) + '/' + cell(p.c0) +
+      (p.sqb ? ' · ' + p.sqb : '') +
       (p.battlesNow ? ' · 🎮 в этом цикле боёв: ' + p.battlesNow : '') +
       (p.pending ? ' · _есть мнимые значения_' : ''));
   });

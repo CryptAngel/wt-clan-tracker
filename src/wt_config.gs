@@ -1,12 +1,13 @@
 // Версия и настройки кода; переопределения — в ⚙️ Config, секреты — в wt_secrets.gs.
 // Растёт при изменении ядра — вместе с git-тегом и записью в CHANGELOG.md.
-const VERSION = '4.2.26';
+const VERSION = '4.2.27';
 
 const CONFIG = {
   // Только ручные настройки. Состояние могут одновременно менять
   // обработчики с разными замками, поэтому оно всегда читается из листа.
   RUN_CACHED_SHEET_KEYS: new Set([
     'clan_url', 'cycle_anchor', 'goal_target', 'kick_keff_threshold',
+    'kick_sqb_cost', 'kick_sqb_weeks', 'kick_sqb_target',
     'module_discord', 'module_squadron', 'module_sqbreplay',
     'sqb_windows', 'sqb_probe_budget', 'sqb_daily_report', 'sqr_poll_sergeant',
     'discord_scan_every_h', 'discord_dead_hours_utc', 'discord_notify_changes', 'discord_badge_color',
@@ -39,6 +40,13 @@ const CONFIG = {
   // смотря где стоит максимум, и мимо порога проходит. Основную работу
   // делает правило двух нулей подряд.
   KICK_KEFF_THRESHOLD: 0.18,
+  // Кик-лист и полковые. Затемнение только в конце сезона: до него ещё есть время
+  // набрать потерянное. Цель — последнее место топа, выпадать из которого нельзя.
+  KICK_SQB_COST:       100,
+  KICK_SQB_WEEKS:      3,
+  KICK_SQB_TARGET:     100,
+  KICK_SQB_TOPS:       [1, 2, 3, 5, 10, 20, 50, 100],
+  SQB_STANDING_MAX_DAYS: 7,
   NEW_PLAYER_KEFF:     0.5,
   PROFILE_DELAY_MS:    230,
   // Меньше PROF_BATCH_SIZE при той же работе на игрока: 30 × 10–12 с

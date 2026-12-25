@@ -1,4 +1,4 @@
-// Календарь и расписание полковых: общие правила для независимых модулей.
+// Календарь, расписание и рейтинг полковых: общие правила для ядра и независимых модулей.
 // Утро первого числа завершает старый сезон; расписание нового можно опубликовать заранее.
 
 function wtSqbSeasonId_(date) {
@@ -10,6 +10,41 @@ function wtSqbSeasonRange_(season) {
   const y = Number(String(season).slice(0, 4)), n = Number(String(season).slice(5));
   return { from: Date.UTC(y, (n - 1) * 2, 1, CONFIG.SQB_SEASON_START_HOUR_UTC),
            to: Date.UTC(y, n * 2, 1, CONFIG.SQB_SEASON_START_HOUR_UTC) };
+}
+
+// Рейтинги обнуляются в полночь UTC первого числа, на 14 часов раньше начала
+// нового сезона по расписанию. Для рейтингов границей служит сброс.
+function wtSqbRatingSeason_(ms) {
+  const shift = CONFIG.SQB_SEASON_START_HOUR_UTC * 3600000;
+  const id = wtSqbSeasonId_(new Date(ms + shift)), r = wtSqbSeasonRange_(id);
+  return { id: id, from: r.from - shift, to: r.to - shift };
+}
+
+// Рейтинг полка по формуле игры: 20 лучших целиком, остальные / 20.
+function wtSqbClanFormula_(ratings) {
+  return ratings.slice().sort(function (a, b) { return b - a; })
+    .reduce(function (sum, r, i) { return sum + (i < 20 ? r : r / 20); }, 0);
+}
+
+// Смены личного рейтинга, за которыми стоит бой: [{ cycle, at, crossed }].
+// rows — строки Snapshots игрока по времени. crossed — смена видна через границу
+// цикла, и бой мог быть ещё в прошлом. Не бой: обнуление (сброс сезона, уход) и
+// возврат к прежнему числу после нуля — страница один раз отдала нули.
+function wtSqbRatingMoves_(rows) {
+  const out = [];
+  let cycle = null, join = null, last = null, top = 0;
+  rows.forEach(function (r) {
+    const c = parseInt(r[SC.CYCLE]), raw = r[SC.RATING], at = parseSnapTs_(r[SC.TS]);
+    const v = raw === '' || raw === null || raw === undefined ? NaN : Number(raw);
+    if (isNaN(c) || !isFinite(v) || !at) return;
+    const j = joinDateMs_(r[SC.JOIN]);
+    if (j !== null && join !== null && j !== join) { last = null; top = 0; }
+    if (last !== null && v !== last && v > 0 && !(last === 0 && v === top)) out.push({ cycle: c, at: at.getTime(), crossed: c !== cycle });
+    cycle = c; last = v;
+    if (j !== null) join = j;
+    if (v > 0) top = v;
+  });
+  return out;
 }
 
 function wtSqbScheduleTarget_(now) {

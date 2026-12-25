@@ -14,6 +14,7 @@ const p = load({ secrets: 'example', exclude: process.env.LEDGER_SRC ? ['wt_poin
 if (process.env.LEDGER_SRC) new vm.Script(fs.readFileSync(process.env.LEDGER_SRC, 'utf8')).runInContext(p.ctx);
 check(!p.loadErrors.length, 'загрузка ' + p.loadErrors.join('; '));
 const X = p.ctx;
+const SC = vm.runInContext('SC', X);
 
 // Ряд снимков по модели игры: очки цикла k видны с захода в цикле post и
 // выпадают на границе k+12. when: mid — между снимками цикла, pre — до
@@ -33,7 +34,7 @@ function snaps(lots, from, to) {
 }
 const full = (from, to, amt) => { const r = []; for (let k = from; k <= to; k++) r.push({ k, amt, post: k + 1 }); return r; };
 const seenOf = lots => lots.reduce((s, l) => { s[l.k] = 5; return s; }, {});
-const ledger = (pts, seen, T, man, join, settled) => X.computePointsLedger_(pts, seen, T, man || {}, join === undefined ? 1 : join, settled);
+const ledger = (pts, seen, T, man, join, settled, rated) => X.computePointsLedger_(pts, seen, T, man || {}, join === undefined ? 1 : join, settled, rated);
 const bal = (pts, r, T) => { const it = []; X.checkWindowBalance_(pts, r.history, r.statusMap, T, it); return it.length; };
 const win = (r, a, b) => { const o = []; for (let k = a; k <= b; k++) o.push(X.pointsLedgerCell_(r, k)); return o.join(','); };
 
@@ -66,10 +67,59 @@ console.log('\n== сценарии');
 }
 { // Вливание видно на странице не сразу после боя.
   const at = h => new Date(X.getCycleDates_(66).start.getTime() + h * 3600000), txt = d => d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
-  const settled = (snapH, battle) => { const s = []; s[vm.runInContext('SC.TS', X)] = at(snapH).toISOString(); s[vm.runInContext('SC.CYCLE', X)] = 66;
-    try { return X.pointsLedgerSettled_({ snaps: [s], lastSeen: battle }); } catch (e) { return e; } };
-  check(settled(5, txt(at(3))) === true && settled(4, txt(at(3))) === false && settled(2, txt(at(3))) === false, 'снимок должен быть не раньше двух часов после боя');
-  check(settled(5, txt(at(-1))) === false && settled(5, '') === false && settled(5, '—') === false, 'бой прошлого цикла или без времени ничего не доказывает');
+  const row = (h, cycle, rating, join) => { const r = []; r[SC.TS] = at(h).toISOString(); r[SC.CYCLE] = cycle || 66; r[SC.RATING] = rating === undefined ? '' : rating; r[SC.JOIN] = join || '01.06.2026'; return r; };
+  const settled = (hours, battle) => X.pointsLedgerSettled_({ snaps: [row(-3, 65)].concat(hours.map(h => row(h))), lastSeen: battle }, {});
+  check(settled([1.5, 5], txt(at(3))) === true && settled([1.5, 4], txt(at(3))) === false && settled([1.5, 2], txt(at(3))) === false, 'снимок должен быть не раньше двух часов после боя');
+  check(settled([1.5, 5], txt(at(-1))) === false && settled([1.5, 5], '') === false && settled([1.5, 5], '—') === false, 'бой прошлого цикла или без времени ничего не доказывает');
+  // 25.12: граница 00:00, окно сдвинулось в 01:27, первый снимок в 01:31, бой в 00:42.
+  check(settled([1.52, 22], txt(at(0.7))) === false && settled([1.52, 22], txt(at(1.6))) === true, 'бой до первого снимка цикла вход не доказывает, после — доказывает');
+
+  const rated = rows => J(X.pointsLedgerRated_(rows)), one = h => J({ 66: at(h).getTime() });
+  check(rated([row(1, 66, 100), row(5, 66, 120), row(9, 66, 130)]) === one(5), 'смена рейтинга внутри цикла — бой, время первой смены');
+  check(rated([row(1, 66, 100), row(5, 66, 80)]) === one(5) && rated([row(1, 66, 0), row(5, 66, 30)]) === one(5), 'рейтинг упал или поднялся с нуля — тоже бой');
+  check(rated([row(-2, 65, 100), row(1, 66, 120), row(5, 66, 120)]) === '{}', 'смена через границу цикла не считается');
+  check(rated([row(1, 66, 1400), row(5, 66, 0), row(9, 66, 0)]) === '{}', 'обнуление не бой');
+  check(rated([row(1, 66, 1400), row(5, 66, 0), row(9, 66, 1400)]) === '{}' && rated([row(1, 66, 1400), row(5, 66, 0), row(9, 66, 25)]) === one(9), 'нули на один снимок — не бой, новый счёт после сброса — бой');
+  check(rated([row(1, 66, 100), row(5, 66, ''), row(9, 66, 'нет')]) === '{}' && rated([row(1, 66, 100), row(5, 66, ''), row(9, 66, 120)]) === one(9), 'пустой и нечисловой рейтинг пропускаются');
+  check(rated([row(1, 66, 100), row(5, 66, 40, '25.12.2026')]) === '{}', 'другое членство не сравнивается');
+  const viaRating = (h, last) => X.pointsLedgerSettled_({ snaps: [row(1, 66, 100), row(h, 66, 120), row(last, 66, 120)], lastSeen: '' }, X.pointsLedgerRated_([row(1, 66, 100), row(h, 66, 120)]));
+  const rows = [row(-60, 64, 100), row(-30, 65, 100), row(1, 66, 100), row(5, 66, 120), row(9, 66, 120)].map(r => { r[SC.TOTAL] = 0; return r; });
+  const cell = upTo => X.pointsLedgerCell_(X.pointsLedgerFor_({ snaps: rows.slice(0, upTo), seen: { 65: 1 }, lastSeen: '', manual: {} }, 66), 65);
+  check(cell(4) === '15?' && cell(5) === '0', 'смена рейтинга текущего цикла доходит до книги: ' + cell(4) + ' → ' + cell(5));
+  check(viaRating(5, 7) === true && viaRating(5, 6.9) === false, 'рейтинг доказывает вход через те же два часа');
+}
+{ // Replay боёв не видел, но рейтинг полковых менялся.
+  const lots = [{ k: 1, amt: 90, post: 2 }, { k: 4, amt: 31, post: 7 }], pts = snaps(lots, 1, 8);
+  const without = ledger(pts, { 1: 5 }, 8), r = ledger(pts, { 1: 5 }, 8, {}, 1, false, { 4: 1 });
+  check(win(without, 1, 7) === '90,31~,0,0,0,0,0' && win(r, 1, 7) === '90,0,0,31,0,0,0' && !r.reviewItems.length, 'адрес — цикл смены рейтинга: ' + win(without, 1, 7) + ' → ' + win(r, 1, 7));
+  const early = ledger(pts, { 1: 5, 3: 2 }, 8, {}, 1, false, { 4: 1 });
+  check(win(early, 1, 4) === '90,0,0,31', 'рейтинг свежее боя Replay — адрес по рейтингу');
+}
+{ // Рейтинг на границе: total не изменился, потому что 50 выпали и новые 50 пришли до первого снимка.
+  const lots = [{ k: 1, amt: 90, post: 2 }, { k: 2, amt: 50, post: 4 }, { k: 13, amt: 50, post: 14, when: 'pre' }], pts = snaps(lots, 1, 14);
+  const r = ledger(pts, { 1: 5 }, 14, {}, 1, false, { 13: 1 });
+  check(r.history[2] === 50 && r.history[3] === 0 && r.history[13] === 50, 'играл по рейтингу — это новое вливание, а не переезд старого: ' + win(r, 1, 13));
+}
+{ // Слипшиеся 460: 360 за c3 и 100 за c5. Книга ставит их на c5 и c4 и исправляется по выпавшему.
+  const lots = [{ k: 1, amt: 90, post: 2 }, { k: 3, amt: 360, post: 7 }, { k: 5, amt: 100, post: 7 }, { k: 15, amt: 10, post: 16 }], pts = snaps(lots, 1, 16);
+  const r = ledger(pts, { 1: 5 }, 16, {}, 1, false, { 4: 1, 5: 1 });
+  check(r.history[3] === 360 && r.history[5] === 100 && r.history[6] === 0, 'переезд — на цикл с боем по рейтингу: ' + win(r, 1, 6));
+}
+{ // Последний сыгранный цикл известен только по рейтингу, вливания нет.
+  const lots = full(1, 12, 200), pts = snaps(lots, 1, 16), r = ledger(pts, seenOf(lots), 16, {}, 1, false, { 15: 1 });
+  check(win(r, 12, 15) === '200,0,0,ждёт' && r.history[15] === 0 && !bal(pts, r, 16) && r.reviewItems.length === 1, 'ждёт входа, число не выдумано: ' + win(r, 12, 15));
+  const big = full(1, 12, 200).concat([{ k: 13, amt: 360, post: 14 }]), rk = ledger(snaps(big, 1, 16), seenOf(big), 16, {}, 1, false, { 15: 1 });
+  check(win(rk, 13, 15) === '360,0,ждёт' && X.pointsLedgerKick_({ vacation: false }, rk, 16, 0.18) === true, 'два нуля остаются двумя нулями: ожидание от кика не спасает');
+  check(win(ledger(pts, seenOf(lots), 16, {}, 1, true, { 15: 1, 16: 1 }), 14, 15) === '0,0', 'смена рейтинга в текущем цикле доказала вход — ноль');
+  check(win(ledger(pts, Object.assign(seenOf(lots), { 13: 3 }), 16, {}, 1, false, { 15: 1 }), 12, 15) === '200,0,0,ждёт', 'более поздний цикл по рейтингу снимает прикидку у раннего');
+  const m = ledger(pts, seenOf(lots), 16, {}, 1, false, { 15: 1 }); m.history[15] = 50; m.statusMap[15] = 'manual';
+  check(win(m, 15, 15) === '50!', 'ручная правка знак ожидания заменяет');
+}
+{ // Рейтинг не двигает начало Replay: до него отсутствие боёв ничего не значит.
+  // На границе c14 выпали 50 и до первого снимка пришли новые 50: total не изменился.
+  const lots = [{ k: 1, amt: 90, post: 2 }, { k: 2, amt: 50, post: 4 }, { k: 13, amt: 50, post: 14, when: 'pre' }, { k: 16, amt: 10, post: 17 }], pts = snaps(lots, 1, 17);
+  const a = ledger(pts, { 16: 2 }, 17), b = ledger(pts, { 16: 2 }, 17, {}, 1, false, { 1: 1 });
+  check(a.history[2] === 50 && J(a.history) === J(b.history), 'начало Replay от рейтинга не сдвигается: ' + win(b, 1, 13));
 }
 { // Последний бой за 7 циклов до захода.
   const lots = [{ k: 1, amt: 90, post: 2 }, { k: 4, amt: 43, post: 11 }], pts = snaps(lots, 1, 12), r = ledger(pts, seenOf(lots), 12);
@@ -166,20 +216,23 @@ console.log('\n== сравнение в журнале');
   player('Same', full(cyc - 20, cyc - 1, 200));
   // Enter: бой прошлого цикла очков не дал, вход доказан боем текущего.
   // Fresh: то же, но бой слишком близко к снимку.
-  ['Enter', 'Fresh'].forEach(n => { player(n, full(cyc - 20, cyc - 2, 200)); X.LR.push([cyc, n, 11 * 200 - 200, 5]); });
+  // Early: бой до первого снимка цикла. Rate: в прошлом цикле менялся только рейтинг.
+  player('Rate', full(cyc - 20, cyc - 2, 200));
+  ['Enter', 'Fresh', 'Early'].forEach(n => { player(n, full(cyc - 20, cyc - 2, 200)); X.LR.push([cyc, n, 11 * 200 - 200, 5]); });
   vm.runInContext(`(function () {
-    const sh = L.ss.getSheetByName(SHEETS.SNAPSHOTS);
+    const sh = L.ss.getSheetByName(SHEETS.SNAPSHOTS), c0 = getCycleNumber(new Date());
     const rows = LR.map(function (x) {
       const r = new Array(SC_COLS).fill(''), at = new Date(getCycleDates_(x[0]).start.getTime() + (x[3] === 5 ? 10800 : x[3] ? 2000 : 1000) * 1000);
-      r[SC.TS] = at.toISOString(); r[SC.CYCLE] = x[0]; r[SC.NICK] = x[1]; r[SC.TOTAL] = x[2]; r[SC.ROLE] = 'Private'; r[SC.JOIN] = '01.06.2026'; r[SC.RATING] = 0;
+      r[SC.TS] = at.toISOString(); r[SC.CYCLE] = x[0]; r[SC.NICK] = x[1]; r[SC.TOTAL] = x[2]; r[SC.ROLE] = 'Private'; r[SC.JOIN] = '01.06.2026'; r[SC.RATING] = x[1] === 'Rate' && (x[0] > c0 - 1 || (x[0] === c0 - 1 && x[3])) ? 40 : 0;
       return r;
     }).sort(function (a, b) { return a[SC.TS] < b[SC.TS] ? -1 : a[SC.TS] > b[SC.TS] ? 1 : 0; });
     sh.getRange(2, 1, rows.length, SC_COLS).setValues(rows);
-    ensureActivityLogRows_(L.ss, ['Kick', 'Same', 'Enter', 'Fresh']);
+    ensureActivityLogRows_(L.ss, ['Kick', 'Same', 'Enter', 'Fresh', 'Early', 'Rate']);
     const al = L.ss.getSheetByName(SHEETS.ACTIVITY_LOG), c = getCycleNumber(new Date());
     al.getRange(2, 1, al.getLastRow() - 1, AL_COLS).getValues().forEach(function (r, i) {
-      if (r[AL.NICK] === 'Enter' || r[AL.NICK] === 'Fresh') {
-        al.getRange(i + 2, AL.SEEN + 1).setValue(new Date(getCycleDates_(c).start.getTime() + (r[AL.NICK] === 'Enter' ? 600000 : 7200000)).toISOString().slice(0, 16).replace('T', ' ') + ' UTC');
+      const seenAt = { Enter: 2400000, Fresh: 7200000, Early: 600000 }[r[AL.NICK]];
+      if (seenAt) {
+        al.getRange(i + 2, AL.SEEN + 1).setValue(new Date(getCycleDates_(c).start.getTime() + seenAt).toISOString().slice(0, 16).replace('T', ' ') + ' UTC');
         const k = []; for (let j = c - 20; j <= c; j++) k.push(j + ':1');
         al.getRange(i + 2, AL.REPLAY_SEEN_CYCLES + 1).setValue(k.join('|'));
       }
@@ -197,20 +250,23 @@ console.log('\n== сравнение в журнале');
   let at = logs.length;
   const ret = vm.runInContext('recalcAllPoints_(true)', X);
   let said = logs.slice(at).filter(l => /книга вливаний/.test(l));
-  check(ret && ret.updatedCount === 4 && strip(sheets()) === without, 'листы с сравнением и без него одинаковы');
+  check(ret && ret.updatedCount === 6 && strip(sheets()) === without, 'листы с сравнением и без него одинаковы');
   const head = said.find(l => /сравнение: \{/.test(l)), sum = head ? JSON.parse(head.slice(head.indexOf('{'))) : {};
-  check(sum.players === 4 && sum.errors === 0 && sum.cells === 44 && sum.balanceLedger === 0 && J(sum.kickOnlyLedger) === '["Kick"]' && !sum.kickOnlyNow.length, 'итог в журнале: ' + J(sum));
+  check(sum.players === 6 && sum.errors === 0 && sum.cells === 66 && sum.balanceLedger === 0 && J(sum.kickOnlyLedger) === '["Kick"]' && !sum.kickOnlyNow.length, 'итог в журнале: ' + J(sum));
   check(sum.changed > 0 && said.some(l => /книга вливаний: Kick: /.test(l)) && !said.some(l => /: Same: /.test(l)),
     'отличия перечислены только у того, у кого они есть: ' + said.slice(1).join(' | '));
 
   check(said.some(l => /: Enter: .*15\?→0$/.test(l)), 'время боя доходит до книги с листа');
   check(!said.some(l => /: Fresh: /.test(l)), 'бой за час до снимка прикидку в журнале не снимает');
 
+  check(!said.some(l => /: Early: /.test(l)), 'бой до первого снимка цикла прикидку не снимает');
+  check(said.some(l => /: Rate: .* 0→ждёт$/.test(l)), 'рейтинг доходит до книги с листа: ' + said.filter(l => /Rate/.test(l)));
+
   X.computePointsLedger_ = () => { throw new Error('поломка'); };
   at = logs.length;
   const r2 = vm.runInContext('recalcAllPoints_(true)', X);
   said = logs.slice(at).filter(l => /книга вливаний/.test(l));
-  check(r2 && r2.updatedCount === 4 && strip(sheets()) === without && said.some(l => /"errors":4/.test(l)), 'поломка книги пересчёт не срывает и видна в журнале');
+  check(r2 && r2.updatedCount === 6 && strip(sheets()) === without && said.some(l => /"errors":6/.test(l)), 'поломка книги пересчёт не срывает и видна в журнале');
 }
 
 console.log('\n' + (failed ? 'ПРОВАЛОВ: ' + failed : 'ВСЕ ПРОВЕРКИ ПРОШЛИ'));

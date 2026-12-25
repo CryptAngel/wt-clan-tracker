@@ -222,6 +222,7 @@ function setup() {
     cfgSh.appendRow(['goal_target',     CONFIG.GOAL_TARGET,                   'Цель полка за цикл, очков']);
     cfgSh.appendRow(['last_prof_cycle', '0',                                  'Цикл последнего обновления профилей']);
     cfgSh.appendRow(['kick_keff_threshold', CONFIG.KICK_KEFF_THRESHOLD,        'Порог K.эфф для кик-листа; пусто = дефолт из wt_config.gs']);
+    configSettings_().filter(s => /^kick_sqb_/.test(s[0])).forEach(s => cfgSh.appendRow([s[0], s[2], s[1]]));
     cfgSh.getRange(1,1,1,3).setFontWeight('bold');
     cfgSh.setColumnWidth(1,160); cfgSh.setColumnWidth(2,300); cfgSh.setColumnWidth(3,280);
   }
@@ -264,7 +265,7 @@ function initReportLayout_(sheet) {
   sheet.setColumnWidth(13, 155); // Бои — «🚜 132 (4|128|0)» не влезает в узкую
   sheet.setColumnWidth(14, 120); // Полковые — «8 / 512 (+47)»
   sheet.setColumnWidth(15, 95);  // Онлайн
-  sheet.setColumnWidth(16, 200); // График (вверху) / Тренд (внизу)
+  sheet.setColumnWidth(16, 200); // График (вверху) / Цена кика (внизу)
 }
 
 // ── Переключатели вида Report ────────────────────────────────────────────
@@ -423,6 +424,10 @@ function initDetailLayout_(sheet) {
 //   systemSheets           — служебные листы: прячутся (hideIfSystem_, tidySheets)
 //   propPrefixes           — префиксы его Script Properties, для справки
 //   seasonSchedule         — чтение и запись расписания БР полковых
+//   clanStanding           — { read() }: место полка в рейтинге полков и границы
+//                            топов, { place, below, at, cut } или null. place —
+//                            место, null — ниже места below; at — мс чтения; cut —
+//                            {топ: рейтинг, который надо превышать, чтобы быть в нём}
 //   postSeasonSchedule, notifyAdmins(text) — отправка расписания и сообщения
 //                            админам (их даёт Discord)
 //   onSnapshot(ss)         — после записи снимка клана
@@ -1228,6 +1233,15 @@ function writeToSnapshots_(ss, members, now, cycleOverride) {
   ensureSnapshotRows_(sheet, lastRow + rows.length);
   sheet.getRange(lastRow + 1, 1, rows.length, rows[0].length).setValues(rows);
   log_('writeToSnapshots_: +' + rows.length + ' rows, cycle ' + cycNum);
+  clanRatingRemember_(tsStr);
+}
+
+// Рейтинг полка со страницы этого снимка. Нужен и при пересборке Report позже, а
+// sqb_clan_rating в Config ведёт только модуль «Полковые» и без него устаревает.
+function clanRatingRemember_(tsStr) {
+  if (typeof CLAN_PAGE_META_ === 'undefined' || !CLAN_PAGE_META_ || CLAN_PAGE_META_.rating === null || CLAN_PAGE_META_.rating === undefined) return;
+  try { PropertiesService.getScriptProperties().setProperty('WT_CLAN_RATING', JSON.stringify({ ts: tsStr, rating: CLAN_PAGE_META_.rating })); }
+  catch (e) { log_('clanRatingRemember_: ' + e); }
 }
 
 function ensureSnapshotRows_(sheet, needed) {
@@ -1930,6 +1944,129 @@ function squadronCell_(nick, stats, ratings, currentCycle) {
          (delta === null ? '' : ' (' + (delta > 0 ? '+' : '') + delta + ')');
 }
 
+// ── Кик-лист: во что обойдётся кик рейтингу полка ───────────────────────
+
+// Настройки кик-листа из ⚙️ Config; пусто или непонятно — дефолт из CONFIG.
+// Офицеры пишут и «топ-50», «31 000», «3 недели»: очевидное понимаем. targetBad —
+// непонятая цель: о ней скажет сама инструкция, журнал офицер не читает.
+function kickSettings_(ss) {
+  const raw = getSettings_(ss, ['kick_keff_threshold', 'kick_sqb_cost', 'kick_sqb_weeks', 'kick_sqb_target']);
+  const keff = parseFloat(raw.kick_keff_threshold);
+  const plain = function (key) { return raw[key].toLowerCase().replace(/(\d)[\s.,](?=\d{3}(?!\d))/g, '$1'); };
+  const num = function (key, def, unit) {
+    const text = plain(key), m = text.match(/^(\d+(?:[.,]\d+)?)\s*(\D*)$/);
+    if (m && (!m[2] || unit && unit.test(m[2]))) return Number(m[1].replace(',', '.'));
+    if (text) log_(key + ' в Config: «' + raw[key] + '» — не число от 0, беру ' + def);
+    return def;
+  };
+  const out = { keff: isFinite(keff) ? keff : CONFIG.KICK_KEFF_THRESHOLD, cost: num('kick_sqb_cost', CONFIG.KICK_SQB_COST),
+                weeks: num('kick_sqb_weeks', CONFIG.KICK_SQB_WEEKS, /^нед[а-я.]*$/), top: CONFIG.KICK_SQB_TARGET, rating: null, targetBad: '' };
+  const m = plain('kick_sqb_target').match(/^(?:(топ|top)[\s-]*)?(\d+)$/), t = m ? Number(m[2]) : 0;
+  if (CONFIG.KICK_SQB_TOPS.indexOf(t) >= 0) out.top = t;
+  else if (t >= 1000 && !m[1]) { out.top = null; out.rating = t; }
+  else if (raw.kick_sqb_target) {
+    out.targetBad = raw.kick_sqb_target.slice(0, 20);
+    log_('kick_sqb_target в Config: «' + raw.kick_sqb_target + '» — не место из списка и не рейтинг от 1000, беру топ-' + out.top);
+  }
+  return out;
+}
+
+function groupDigits_(n) { return String(n).replace(/\B(?=(\d{3})+$)/g, ' '); }
+
+function daysText_(n) {
+  const a = n % 10, b = n % 100;
+  return n + ' ' + (a === 1 && b !== 11 ? 'день' : a >= 2 && a <= 4 && (b < 12 || b > 14) ? 'дня' : 'дней');
+}
+
+// Место и границы топов от модуля, который их читает. null — неизвестны: нет
+// такого модуля, чтение из прошлого сезона или старое.
+function clanStanding_(nowMs) {
+  let s = null;
+  wtModules_().forEach(function (m) {
+    if (s || !m.clanStanding) return;
+    try { s = m.clanStanding.read(); } catch (e) { log_(m.name + '.clanStanding: ' + e); }
+  });
+  if (!s || !(s.at > 0) || nowMs - s.at > CONFIG.SQB_STANDING_MAX_DAYS * 86400000 ||
+      wtSqbRatingSeason_(s.at).id !== wtSqbRatingSeason_(nowMs).id) return null;
+  return s;
+}
+
+// Рейтинг полка на снимок ts: со страницы, если снимок тот же, иначе по формуле.
+function clanRatingAt_(ts, formula) {
+  try {
+    const x = JSON.parse(PropertiesService.getScriptProperties().getProperty('WT_CLAN_RATING') || 'null');
+    if (x && x.ts === ts && x.rating !== null && isFinite(x.rating)) return x.rating;
+  } catch (e) { /* по формуле */ }
+  return Math.round(formula);
+}
+
+// Дописывает кандидатам kickCost (число | null — рейтинг 0 или неизвестен), kickDark,
+// kickSqb («−179 · ⚔️ пр-3» | '') и возвращает строки инструкции; пусто — о цене
+// говорить не о чем. Всё — на время снимка ts: рейтинги, срок и место сравнимы.
+// Групповая потеря считается сразу: на место каждого ушедшего из двадцатки
+// встаёт следующий, и цены по одному не складываются.
+function kickSqbPrices_(players, kicks, snaps, currentCycle, ts, cfg) {
+  const rated = players.map(function (p) { return { nick: p.nick, r: p.rating > 0 ? p.rating : 0 }; });
+  const all = wtSqbClanFormula_(rated.map(function (x) { return x.r; }));
+  const loss = function (list) {
+    const gone = {};
+    list.forEach(function (p) { gone[p.nick] = true; });
+    return Math.round(all - wtSqbClanFormula_(rated.filter(function (x) { return !gone[x.nick]; }).map(function (x) { return x.r; })));
+  };
+  const nowMs = parseSnapTs_(ts).getTime(), season = wtSqbRatingSeason_(nowMs);
+  const late = cfg.weeks > 0 && nowMs >= season.to - cfg.weeks * 7 * 86400000;
+  const minus = function (n) { return n > 0 ? '−' + groupDigits_(n) : '0'; };
+
+  const own = Object.create(null);
+  kicks.forEach(function (p) { if (p.rating > 0) own[p.nick] = []; });
+  snaps.forEach(function (r) { if (own[r[SC.NICK]]) own[r[SC.NICK]].push(r); });
+  kicks.forEach(function (p) {
+    p.kickCost = null; p.kickDark = false; p.kickSqb = '';
+    if (p.rating === null) { p.kickSqb = 'рейтинг неизвестен'; return; }
+    if (!(p.rating > 0)) return;
+    p.kickCost = loss([p]);
+    p.kickDark = late && cfg.cost > 0 && p.kickCost >= cfg.cost;
+    const rows = own[p.nick].sort(function (a, b) { const x = tsToStr_(a[SC.TS]), y = tsToStr_(b[SC.TS]); return x < y ? -1 : x > y ? 1 : 0; });
+    const m = wtSqbRatingMoves_(rows).pop(), ago = m ? currentCycle - m.cycle + (m.crossed ? 1 : 0) : 99;
+    p.kickFought = ago <= 0 ? 'сейчас' : ago <= 3 ? 'пр-' + ago : 'давно';
+    p.kickSqb = minus(p.kickCost) + ' · ⚔️ ' + p.kickFought;
+  });
+
+  const priced = kicks.filter(function (p) { return p.kickCost !== null; });
+  if (!priced.length) return [];
+  const dark = priced.filter(function (p) { return p.kickDark; });
+  const sample = priced.slice().sort(function (a, b) { return b.kickCost - a.kickCost; })[0];
+
+  const st = clanStanding_(nowMs), cut = cfg.rating !== null ? cfg.rating : st && st.cut && st.cut[cfg.top];
+  const spare = cut > 0 ? clanRatingAt_(ts, all) - cut : null;
+  const place = !st ? (cfg.rating === null ? 'Место неизвестно' : '') : st.place ? 'Место ' + st.place : 'Место ниже ' + st.below + '-го';
+  const goal = cfg.rating !== null ? 'цель — рейтинг ' + groupDigits_(cfg.rating) : 'цель топ-' + cfg.top;
+  let where = place ? place + ', ' + goal : goal.charAt(0).toUpperCase() + goal.slice(1);
+  if (spare !== null) {
+    where += spare >= 0 ? ', запас ' + groupDigits_(spare) : ', ниже цели на ' + groupDigits_(-spare);
+    if (cfg.rating === null) where += ' (граница на ' + Utilities.formatDate(new Date(st.at), 'UTC', 'dd.MM HH:mm') + ' UTC)';
+  } else if (st) where += ', граница неизвестна';
+
+  // Полк уже ниже цели — выпадать неоткуда.
+  const verdict = function (n) {
+    if (spare === null || spare < 0 || n <= spare) return '';
+    return cfg.rating !== null ? ', ниже цели на ' + groupDigits_(n - spare) : ', вылет из топ-' + cfg.top;
+  };
+  const group = function (label, list) { const n = loss(list); return label + ': ' + minus(n) + verdict(n) + '.'; };
+  const days = Math.floor((season.to - nowMs) / 86400000);
+  return [
+    '«' + minus(sample.kickCost) + '» — сколько рейтинга потеряет полк, если кикнуть игрока сейчас. ' +
+      (dark.length ? '⬛ — потеря от ' + groupDigits_(cfg.cost) + '. ' : '') +
+      '«⚔️ ' + sample.kickFought + '» — когда он последний раз играл полковые.',
+    [where + '.',
+     dark.length && dark.length < priced.length ? group('Все светлые сразу', kicks.filter(function (p) { return !p.kickDark; })) : '',
+     group('Весь список', kicks),
+     days > 0 ? 'До конца сезона ' + daysText_(days) + '.' : 'Сегодня последний день сезона.',
+     'Решает офицер.'].filter(String).join(' '),
+    cfg.targetBad ? '⚠️ Цель в Config не понята: «' + cfg.targetBad + '». Взят топ-' + cfg.top + '.' : '',
+  ].filter(String);
+}
+
 function rebuildReport_(ss, historyByNick) {
   // Раскладку применяем на каждой пересборке, а не только в setup(): ширины
   // привязаны к НОМЕРУ колонки, и после вставки «Бои» все правые колонки
@@ -2102,6 +2239,7 @@ function rebuildReport_(ss, historyByNick) {
     // игрока в Snapshots, как есть: он приходит со страницы полка при каждом
     // снимке. Строкой, чтобы 0 не превратился в «—» при записи.
     const rating = mRow[SC.RATING];
+    const ratingNum = rating === '' || rating === null || rating === undefined || !isFinite(Number(rating)) ? null : Number(rating);
     const squadron = wtModuleOn_('squadron')
       ? squadronCell_(nick, sqbStats, sqbRatings, currentCycle)
       : (rating === '' || rating === null || rating === undefined ? '—' : String(rating));
@@ -2115,7 +2253,7 @@ function rebuildReport_(ss, historyByNick) {
     // больше, чем известно, поэтому пусто.
     const discord = (dStatus && dStatus !== 'none') ? (DISCORD.BADGE[dStatus] || '') : '';
 
-    return {nick, total, role, join, cycles:cyclesCount, cyclesLifetime, avg, c3, c2, c1, c0, squadron,
+    return {nick, total, role, join, cycles:cyclesCount, cyclesLifetime, avg, c3, c2, c1, c0, squadron, rating: ratingNum,
             discord, dStatus,
             keff, spark, lastSeen, alStatus, ptsStatus, onVacation, startCycle, newcomerNoShow, battles,
             // Какие из пр-3/пр-2/пр-1 — мнимые (заработано, но не проведено).
@@ -2139,6 +2277,9 @@ function rebuildReport_(ss, historyByNick) {
   repSh.showRows(1, repSh.getMaxRows());
   repSh.clearContents();
   repSh.clearFormats();
+  // Объединение заголовка кик-листа переживает очистку. Список сдвинулся — оно
+  // накрыло бы строку игрока или инструкцию, и от строки осталась бы одна ячейка.
+  repSh.getRange(5, 1, repSh.getMaxRows() - 4, repSh.getMaxColumns()).breakApart();
   repSh.setFrozenRows(0);
 
   const total    = players.length;
@@ -2352,8 +2493,7 @@ function rebuildReport_(ss, historyByNick) {
   // дефолт из CONFIG, который лежит рядом с KEFF_WEIGHTS: это параметры одной
   // формулы, и разносить их по разным местам значит потом искать, какое из
   // чисел настоящее. Третьего места (константы прямо здесь) больше нет.
-  const kickThrRaw = parseFloat(getConfig_(ss, 'kick_keff_threshold'));
-  const KICK_KEFF_THRESHOLD_ = isFinite(kickThrRaw) ? kickThrRaw : CONFIG.KICK_KEFF_THRESHOLD;
+  const kickCfg = kickSettings_(ss), KICK_KEFF_THRESHOLD_ = kickCfg.keff;
 
   // +9, а не +7: три пустые строки вместо одной. Данные кончаются на
   // rows.length + 5.
@@ -2367,12 +2507,22 @@ function rebuildReport_(ss, historyByNick) {
     )
   );
 
+  // Полковые состав списка не меняют: цена — сведения офицеру, решает он.
+  // Сбой расчёта цены не повод остаться без кик-листа, но и половина цен без
+  // инструкции не нужна: список уходит в прежнем виде.
+  let kickGuide = [];
+  try { kickGuide = kickSqbPrices_(players, kicks, allSnaps, currentCycle, latestTs, kickCfg); }
+  catch (e) {
+    log_('kickSqbPrices_: ' + e);
+    kicks.forEach(function (p) { p.kickDark = false; p.kickSqb = ''; });
+  }
+
   // Discord получает ровно этот список, а не пересчитывает свой: сообщение
   // в admin-chat не должно расходиться с Report.
   if (wtModuleOn_('discord')) {
     try {
       discordStoreKickList_({
-        cycle: currentCycle, snapTs: latestTs, threshold: KICK_KEFF_THRESHOLD_,
+        cycle: currentCycle, snapTs: latestTs, threshold: KICK_KEFF_THRESHOLD_, guide: kickGuide,
         players: kicks.map(function (p) {
           const al = alogMap[p.nick];
           const rb = al ? decodeReplayBattlesSafe_(al[AL.REPLAY_BATTLES]) : {};
@@ -2383,6 +2533,7 @@ function rebuildReport_(ss, historyByNick) {
             newcomer: !!p.newcomerNoShow, onZeros: p.c0 === 0 && p.c1 === 0,
             pending: !!(pc.c0 || pc.c1 || pc.c2),
             battlesNow: rb[currentCycle] || 0,
+            dark: !!p.kickDark, sqb: p.kickSqb || '', sqbPlays: p.rating > 0,
           };
         }),
       });
@@ -2404,22 +2555,34 @@ function rebuildReport_(ss, historyByNick) {
     .setFontColor('#ffffff').setFontWeight('bold');
 
   if (kicks.length > 0) {
-    const KICK_HDR = ['#','Роль','D','Ник','Вступил','Цикл.','Total','Ср/ц','пр-3','пр-2','пр-1','K.эфф','Бои','Полковые','Онлайн','Тренд'];
-    repSh.getRange(kickRow+1, 1, 1, KICK_HDR.length)
+    // Инструкция не объединяется: длинный текст и так виден поверх пустых
+    // соседних ячеек, а лишнее объединение пришлось бы снимать.
+    const kickTop = kickRow + 1 + kickGuide.length;   // строка шапки, игроки — под ней
+    if (kickGuide.length) {
+      repSh.getRange(kickRow + 1, 1, kickGuide.length, HDR.length).setBackground('#fff8e1').setNumberFormat('@');
+      repSh.getRange(kickRow + 1, 1, kickGuide.length, 1).setHorizontalAlignment('left')
+        .setWrapStrategy(SpreadsheetApp.WrapStrategy.OVERFLOW).setValues(kickGuide.map(function (l) { return [l]; }));
+    }
+    const KICK_HDR = ['#','Роль','D','Ник','Вступил','Цикл.','Total','Ср/ц','пр-3','пр-2','пр-1','K.эфф','Бои','Полковые','Онлайн',
+                      kickGuide.length ? 'Цена кика · полковые' : 'Тренд'];
+    repSh.getRange(kickTop, 1, 1, KICK_HDR.length)
       .setValues([KICK_HDR])
       .setFontWeight('bold');
 
     kicks.forEach((p, i) => {
-      // У новичка тренд считать не из чего — вместо него причина попадания.
+      // Рейтинг 0 — цены нет, вместо неё тренд. У новичка тренд считать не из
+      // чего — вместо него причина попадания.
       // Прочерк по боям виден прямо в строке: если Replay просто не отработал,
       // это будет заметно по тому, что пусто у ВСЕХ, а не у одного.
-      const trend = p.newcomerNoShow
-        ? '🆕 вступил в цикле ' + p.startCycle + ', боёв нет'
-        : calcTrend_(p.c3, p.c2, p.c1, p.c0);
+      const price = p.kickSqb ? (p.kickDark ? '⬛ ' : '') + p.kickSqb : '';
+      const why = p.newcomerNoShow
+        ? '🆕 вступил в цикле ' + p.startCycle + (p.rating > 0 ? ', обычных боёв нет, полковые есть' : ', боёв нет')
+        : '';
+      const last = [price, why].filter(String).join(' · ') || calcTrend_(p.c3, p.c2, p.c1, p.c0);
 
-      repSh.getRange(kickRow+2+i, 12, 1, 4).setNumberFormat('@'); // K.эфф, Бои, Полковые, Онлайн
-      repSh.getRange(kickRow+2+i, 6, 1, 1).setNumberFormat('@');  // Цикл.
-      repSh.getRange(kickRow+2+i, 1, 1, KICK_HDR.length)
+      repSh.getRange(kickTop+1+i, 12, 1, 4).setNumberFormat('@'); // K.эфф, Бои, Полковые, Онлайн
+      repSh.getRange(kickTop+1+i, 6, 1, 1).setNumberFormat('@');  // Цикл.
+      repSh.getRange(kickTop+1+i, 1, 1, KICK_HDR.length)
         .setValues([[
           i + 1,
           roleIcon_(p.role) + ' ' + p.role,
@@ -2437,10 +2600,11 @@ function rebuildReport_(ss, historyByNick) {
           p.battles ? p.battles.text : '—',
           p.squadron || '—',
           p.lastSeen ? p.lastSeen.toString().substring(0, 10) : '—',
-          trend,
+          last,
         ]])
         .setNumberFormat('@')
-        .setBackground('#ffebee');
+        .setBackground(p.kickDark ? '#404040' : '#ffebee')
+        .setFontColor(p.kickDark ? '#ffffff' : '#000000');
     });
 
     // Та же картинка, что в основной таблице: кик-лист читают вместо неё,
@@ -2448,9 +2612,9 @@ function rebuildReport_(ss, historyByNick) {
     if (dmap) {
       try {
         const kickOk = [];
-        kicks.forEach(function (p, i) { if (p.dStatus === 'ok') kickOk.push(kickRow + 2 + i); });
+        kicks.forEach(function (p, i) { if (p.dStatus === 'ok') kickOk.push(kickTop + 1 + i); });
         if (kickOk.length) discordPaintIcons_(repSh, 3, kickOk);
-        repSh.getRange(kickRow + 2, 3, kicks.length, 1).setHorizontalAlignment('center');
+        repSh.getRange(kickTop + 1, 3, kicks.length, 1).setHorizontalAlignment('center');
       } catch (e) { log_('rebuildReport_: значки Discord в кик-листе не нарисованы (' + e + ')'); }
     }
 
@@ -2459,19 +2623,18 @@ function rebuildReport_(ss, historyByNick) {
     // девается, но число, на котором она держится, читается как прикидка.
     // Без этого офицер видит «пр-2 = 60» и считает, что человек играл, тогда
     // как 60 — это четыре боя × 15, взятые с потолка.
-    const kickPendA1 = [];
-    kicks.forEach(function (p, i) {
-      const row = kickRow + 2 + i;
-      if (!p.pendingCols) return;
-      if (p.pendingCols.c2) kickPendA1.push('I' + row);
-      if (p.pendingCols.c1) kickPendA1.push('J' + row);
-      if (p.pendingCols.c0) kickPendA1.push('K' + row);
+    // На тёмной строке синий не читается — там он светлый.
+    [[false, '#3f51b5'], [true, '#90caf9']].forEach(function (x) {
+      const a1 = [];
+      kicks.forEach(function (p, i) {
+        const row = kickTop + 1 + i;
+        if (!p.pendingCols || !!p.kickDark !== x[0]) return;
+        if (p.pendingCols.c2) a1.push('I' + row);
+        if (p.pendingCols.c1) a1.push('J' + row);
+        if (p.pendingCols.c0) a1.push('K' + row);
+      });
+      if (a1.length) repSh.getRangeList(a1).setFontStyle('italic').setFontColor(x[1]);
     });
-    if (kickPendA1.length) {
-      repSh.getRangeList(kickPendA1)
-        .setFontStyle('italic')
-        .setFontColor('#3f51b5');
-    }
   }
 
   log_('rebuildReport_: OK, ' + players.length + ' players, forecast=' + forecast);
@@ -3279,6 +3442,20 @@ function getConfig_(ss, key) {
     row = configRead_(ss).find(r => r[0] === key);
   }
   return row ? row[1].toString() : null;
+}
+
+// Несколько настроек одним чтением листа. В отличие от getConfig_, отсутствие
+// строки повторного чтения не вызывает: после обновления новых строк в листе ещё нет.
+function getSettings_(ss, keys) {
+  let rows;
+  if (WT_PERF_) {
+    const cache = WT_PERF_.configRows || (WT_PERF_.configRows = new Map()), id = ss.getId();
+    rows = cache.get(id);
+    if (!rows) cache.set(id, rows = configRead_(ss).filter(r => CONFIG.RUN_CACHED_SHEET_KEYS.has(r[0])));
+  } else rows = configRead_(ss);
+  const out = {};
+  keys.forEach(k => { const r = rows.find(x => x[0] === k); out[k] = r ? String(r[1]).trim() : ''; });
+  return out;
 }
 
 function setConfig_(ss, key, value) {
@@ -4223,6 +4400,12 @@ function configSettings_() {
                                CONFIG.CYCLE_ANCHOR.toISOString()],
     ['goal_target',            'Цель полка за цикл, очков. Пусто — ' + CONFIG.GOAL_TARGET + ' из кода.', CONFIG.GOAL_TARGET],
     ['kick_keff_threshold',    'Порог K.эфф для кик-листа: 0.24 = 24%. Пусто — ' + CONFIG.KICK_KEFF_THRESHOLD + ' из кода.'],
+    ['kick_sqb_cost',          'Кик-лист: строка становится тёмной (⬛), если кик отнимет у полка столько рейтинга ' +
+                               'полковых или больше. 0 — не затемнять. Пусто — ' + CONFIG.KICK_SQB_COST + '.', CONFIG.KICK_SQB_COST],
+    ['kick_sqb_weeks',         'Кик-лист: за сколько недель до конца сезона полковых начинать затемнять строки. ' +
+                               '9 — весь сезон, 0 — никогда. Цена кика видна всегда. Пусто — ' + CONFIG.KICK_SQB_WEEKS + '.', CONFIG.KICK_SQB_WEEKS],
+    ['kick_sqb_target',        'Кик-лист: какое место или рейтинг полк хочет удержать. Место: ' + CONFIG.KICK_SQB_TOPS.join(', ') +
+                               '. Рейтинг полка: число от 1000, например 30000. Пусто — топ-' + CONFIG.KICK_SQB_TARGET + '.', ''],
     ['module_squadron',        'Модуль «Полковые»: FALSE — выключен (меню, триггеры, отчёты). ' +
                                'После переключения — «🔁 Пересоздать триггеры».', true],
     ['module_discord',         'Модуль «Discord»: FALSE — выключен (меню, триггеры, значки, кик-лист ' +

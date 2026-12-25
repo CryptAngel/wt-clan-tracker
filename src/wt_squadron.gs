@@ -1,6 +1,6 @@
 // Полковые бои: сбор, рейтинги, витрина и отчёты.
 // Устройство — docs/knowledge.md §13; модуль работает без разбора реплеев.
-const SQUADRON_VERSION = '4.13.5';
+const SQUADRON_VERSION = '4.13.6';
 
 // Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
 // по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
@@ -1893,12 +1893,6 @@ function sqbOurRatings_(w, d) {
   return out;
 }
 
-// Рейтинг полка по формуле игры: 20 лучших целиком, остальные / 20.
-function sqbClanFormula_(ratings) {
-  return ratings.slice().sort(function (a, b) { return b - a; })
-    .reduce(function (sum, r, i) { return sum + (i < 20 ? r : r / 20); }, 0);
-}
-
 // uid ника для сальдо: ростер, UID_MAP, Alumni. Листы читаются только по
 // вызову: он нужен лишь в вечер, когда кто-то и ушёл, и пришёл. null —
 // неизвестен или неоднозначен.
@@ -1964,7 +1958,7 @@ function sqbSaldo_(w, uidOf) {
     });
     out.gone = gone.map(function (n) { return { nick: n, r: w.pre[n] }; }).sort(function (a, b) { return b.r - a.r; });
     const post = Object.keys(w.post).map(function (n) { return w.post[n]; });
-    if (!unsure) out.goneCost = Math.round(sqbClanFormula_(post.concat(gone.map(function (n) { return w.pre[n]; }))) - sqbClanFormula_(post));
+    if (!unsure) out.goneCost = Math.round(wtSqbClanFormula_(post.concat(gone.map(function (n) { return w.pre[n]; }))) - wtSqbClanFormula_(post));
   }
   if (w.clanPre != null && w.clanPost != null && !unsure) out.clanGame = w.clanPost - w.clanPre + out.goneCost;
   return out;

@@ -152,7 +152,7 @@ const sal = JSON.parse(run(`(function () {
   const uids = { P0: '1', P24: '25', New: '900', Renamed: '1' };
   const mk = function (edit, extra) {
     const post = Object.assign({}, base); edit(post);
-    const sum = function (m) { return Math.round(sqbClanFormula_(Object.keys(m).map(function (n) { return m[n]; }))); };
+    const sum = function (m) { return Math.round(wtSqbClanFormula_(Object.keys(m).map(function (n) { return m[n]; }))); };
     const w = Object.assign({ pre: base, post: post, clanPre: sum(base), clanPost: sum(post) }, extra);
     const r = sqbSaldo_(w, function (n) { return uids[n] || null; });
     return { moves: r.moves, gone: r.gone.map(function (g) { return g.nick + ':' + g.r; }).join(), cost: r.goneCost, game: r.clanGame, full: w.clanPost - w.clanPre };
