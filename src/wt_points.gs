@@ -1,7 +1,7 @@
 // ═══════════════════════════════════════════════════════════════
 // WT CLAN TRACKER — wt_points.gs
-// Движок очков floor/ceil и сверка баланса окна. Модель игры, на которой он
-// стоит, — docs/knowledge.md §1 и §4.
+// Очки игрока: вход и результат расчёта, сверка баланса окна, накопитель Replay.
+// Сам расчёт — wt_points_ledger.gs, модель игры — docs/knowledge.md §1 и §4.
 // ═══════════════════════════════════════════════════════════════
 
 
@@ -59,7 +59,7 @@ function decodeReplayBattlesSafe_(raw) {
 }
 
 // ───────────────────────────────────────────────────────────────
-//  2. ЯДРО: floor/ceil
+//  2. СНИМКИ ПО ЦИКЛАМ
 // ───────────────────────────────────────────────────────────────
 
 /**
@@ -75,7 +75,7 @@ function decodeReplayBattlesSafe_(raw) {
 const PENDING_PTS_PER_BATTLE = 15;
 
 // Группирует снимки игрока по циклам: floor (min) и ceil (max).
-// Стейл-фильтр НЕ применяется — см. шапку файла.
+// Стейл-фильтра нет: ранний снимок цикла — это и есть floor.
 function buildFloorCeil_(playerSnaps) {
   const by = {};
   playerSnaps.forEach(function (s) {
@@ -87,236 +87,6 @@ function buildFloorCeil_(playerSnaps) {
     by[c].n++;
   });
   return by;
-}
-
-// Основной расчёт. Возвращает {history, statusMap, reviewItems, methodMap}.
-// Ветки:
-//   floor < ceil  → points = ceil-floor. События разнесены во времени,
-//                   измеряем вливание напрямую. PS_OK. (100% на эталонах)
-//   floor == ceil → события слились (игрок был онлайн на самой границе)
-//                   либо логина не было вовсе. Прямое измерение недоступно,
-//                   но уравнение баланса замыкается через выпавшее:
-//                     points[C-1] = (ceil[C] - ceil[C-1]) + points[C-11]
-//                   Выпавшее известно из собственной истории, поэтому это
-//                   вывод, а не догадка. PS_ESTIMATED ставим лишь когда
-//                   выпавшее неизвестно, либо расчёт даёт 0 вопреки Replay.
-// Каскад через 11 циклов невозможен: основная ветка не читает историю.
-// Конфликты >360 невозможны: ceil-floor в пределах одного цикла ≤ 360.
-function computePointsFloorCeil_(playerSnaps, replaySeen, currentCycle) {
-  const fc = buildFloorCeil_(playerSnaps);
-  const cycles = Object.keys(fc).map(Number).sort(function (a, b) { return a - b; });
-  const history = {}, statusMap = {}, methodMap = {};
-  const reviewItems = [];
-  replaySeen = replaySeen || {};
-
-  // Идём с i=0: ветке fc предыдущий цикл не нужен (она меряет ceil-floor
-  // внутри одного цикла), поэтому самый первый наблюдаемый цикл тоже даёт
-  // полноценное измерение. Ветки, которым нужен prev, проверяют i>0 сами.
-  for (let i = 0; i < cycles.length; i++) {
-    const c = cycles[i];
-    const credited = c - 1;
-    if (credited >= currentCycle) continue;      // только завершённые циклы
-    const cur = fc[c], prev = (i > 0) ? fc[cycles[i - 1]] : null;
-
-    if (cur.floor < cur.ceil) {
-      // ── Прямое измерение вливания ──
-      const span = cur.ceil - cur.floor;
-      const pts  = Math.max(0, Math.min(CONFIG.MAX_PER_CYCLE, span));
-      history[credited]   = pts;
-      statusMap[credited] = PS_OK;
-      methodMap[credited] = 'fc';
-      // Больше 360 — это два вливания: каждое приходит только за один цикл, а
-      // между ними не было верного снимка. Кламп оставляем (иначе цикл уйдёт за
-      // потолок), но потерю показываем — раньше она исчезала бесшумно.
-      // Разнести сумму по циклам из total нельзя: нужна история наград.
-      // Проверено на реальном случае: span 460 в c31, игра даёт c30=360 и c31=100.
-      if (span > CONFIG.MAX_PER_CYCLE &&
-          (currentCycle - credited) <= POINTS_HISTORY_CYCLES) {
-        reviewItems.push({
-          cycle: credited, status: PS_ESTIMATED,
-          reason: 'Между двумя вливаниями не было верного снимка: вместе вышло ' + span + ' при потолке ' +
-                  CONFIG.MAX_PER_CYCLE + '. Потеряно ' + (span - CONFIG.MAX_PER_CYCLE) +
-                  ' очков, и цикл-владелец неизвестен. Нужна история наград из игры.',
-          deltaTotal: span, suggested: pts,
-          replayConfirmed: !!replaySeen[credited],
-          resolution: 'needs-game-data',
-        });
-      }
-      continue;
-    }
-
-    // ── blind-flat: floor == ceil ──
-    // Событий два (вычитание C-11 и вливание C-1), а наблюдаемых чисел одно.
-    // Уравнение баланса через границу:
-    //     total[C] - total[C-1] = points[C-1] - points[C-11]
-    // ⇒   points[C-1] = observed + points[C-11]
-    // Выпавшее берём из СВОЕЙ же истории, посчитанной ветками fc/grow —
-    // они не зависят от прошлого, поэтому якорь чистый и каскад невозможен.
-    // Частный случай: total не изменился ⇒ вливание в точности равно
-    // выпавшему (так cap-игрок, зашедший на самой границе, сохраняет 360).
-    // Разрыв в снимках (пропущенный цикл) ломает баланс: observed тогда
-    // охватывает ДВА перехода границы, а expired учитывает один. Считаем,
-    // но помечаем — доверять такому числу нельзя.
-    const gapped = (c - cycles[i - 1]) > 1;
-    // Потолок окна: total = POINTS_HISTORY_CYCLES × MAX. Сумма 11 циклов
-    // достигает максимума, только если КАЖДЫЙ из них максимальный — иначе
-    // арифметика не сходится. Значит для игрока на потолке ответ известен
-    // точно, без обращения к выпавшему. Это тот случай, где игроки на
-    // потолке раньше обнулялись.
-    // Без предыдущего цикла плоское значение ни с чем не сравнить —
-    // observed не определён, вывести нечего.
-    if (!prev) continue;
-
-    const WINDOW_CAP = POINTS_HISTORY_CYCLES * CONFIG.MAX_PER_CYCLE;
-    if (cur.ceil >= WINDOW_CAP) {
-      history[credited]   = CONFIG.MAX_PER_CYCLE;
-      statusMap[credited] = PS_OK;
-      methodMap[credited] = 'cap';
-      continue;
-    }
-
-    const observed = cur.ceil - prev.ceil;
-    const expired  = (history[credited - POINTS_HISTORY_CYCLES] !== undefined)
-                     ? history[credited - POINTS_HISTORY_CYCLES] : 0;
-    const battles  = replaySeen[credited] || 0;
-    const pts = Math.max(0, Math.min(CONFIG.MAX_PER_CYCLE, observed + expired));
-
-    history[credited]   = pts;
-    methodMap[credited] = 'flat';
-
-    // Выпавшее «неизвестно» только если цикл C-11 существовал и должен был
-    // выпасть, но его значение не посчитано. Если же C-11 РАНЬШЕ первого
-    // наблюдаемого цикла, окно ещё не заполнено — вычитать нечего, и
-    // expired=0 не догадка, а достоверный ноль (фаза набора окна).
-    // Выпавшее достоверно равно нулю только если до первого наблюдаемого
-    // цикла игрок ничего не набрал (floor первого цикла = 0). Если он пришёл
-    // к нам с ненулевым total, у него была предыстория, которая будет
-    // выпадать, — и её значения мы не знаем.
-    const expiringCycle = credited - POINTS_HISTORY_CYCLES;
-    const hadPrior      = (fc[cycles[0]].floor > 0);
-    const windowFull    = (expiringCycle >= cycles[0]) || hadPrior;
-    const derivable     = !windowFull || (history[expiringCycle] !== undefined);
-    const isRecent  = (currentCycle - credited) <= POINTS_HISTORY_CYCLES;
-
-    if (gapped) {
-      statusMap[credited] = PS_ESTIMATED;
-      if (isRecent) {
-        reviewItems.push({
-          cycle: credited, status: PS_ESTIMATED,
-          reason: 'Разрыв в снимках (нет цикла ' + (c - 1) + '): плоский total ' +
-                  cur.ceil + ', дельта охватывает несколько границ' +
-                  (battles > 0 ? '; Replay подтверждает ' + battles + ' боёв' : ''),
-          deltaTotal: observed, suggested: pts, replayConfirmed: battles > 0,
-        });
-      }
-    } else if (!derivable && isRecent) {
-      statusMap[credited] = PS_ESTIMATED;
-      reviewItems.push({
-        cycle: credited, status: PS_ESTIMATED,
-        reason: 'Плоский total (floor=ceil=' + cur.ceil + '), выпавшее за цикл ' +
-                (credited - POINTS_HISTORY_CYCLES) + ' неизвестно' +
-                (battles > 0 ? '; Replay подтверждает ' + battles + ' боёв' : ''),
-        deltaTotal: observed, suggested: pts, replayConfirmed: battles > 0,
-      });
-    } else if (pts === 0 && battles > 0) {
-      // Replay видит бои, а total не вырос — значит очки заработаны, но ещё
-      // НЕ ПРОВЕДЕНЫ: вливание происходит только при следующем логине.
-      // Сколько именно — из total не извлечь, поэтому ставим мнимую оценку
-      // и помечаем PS_PENDING. Как только игрок зайдёт, ветка fc измерит
-      // настоящее вливание и заменит прикидку. Если не зайдёт никогда —
-      // ноль останется справедливым: очки так и не будут начислены.
-      const provisional = Math.max(0, Math.min(CONFIG.MAX_PER_CYCLE,
-                                               battles * PENDING_PTS_PER_BATTLE));
-      history[credited]   = provisional;
-      statusMap[credited] = PS_PENDING;
-      methodMap[credited] = 'pending';
-      // Вне окна очков строка бессмысленна: ручное значение всё равно
-      // вытеснится при следующей сериализации. Статус остаётся — исчезает
-      // только запрос к офицеру. Ветки PS_ESTIMATED эту проверку уже делают,
-      // здесь её не было: отсюда вечные строки по циклам старше окна.
-      if (isRecent) reviewItems.push({
-        cycle: credited, status: PS_PENDING,
-        reason: 'Не проведено: Replay подтверждает ' + battles + ' боёв, но вливание ' +
-                'ещё не случилось (игрок не заходил после конца цикла). Значение ' +
-                provisional + ' — мнимое (' + PENDING_PTS_PER_BATTLE + '/бой), ' +
-                'уточнится автоматически при следующем логине.',
-        deltaTotal: observed, suggested: provisional, replayConfirmed: true,
-      });
-    } else {
-      statusMap[credited] = PS_OK;
-    }
-  }
-
-  // Переатрибуция отложенного вливания — см. функцию ниже.
-  reattributeDelayedInflow_(history, statusMap, methodMap, reviewItems,
-                            replaySeen, currentCycle);
-
-  return { history: history, statusMap: statusMap,
-           reviewItems: reviewItems, methodMap: methodMap };
-}
-
-// Переносит измеренное вливание на цикл, которому оно реально принадлежит.
-// Вливание при логине в цикле C — это очки ПОСЛЕДНЕГО СЫГРАННОГО цикла, а не
-// обязательно C-1. Если игрок заходит через раз, ветка fc припишет их не туда.
-// Признак, по которому это видно (реальный случай):
-//     цикл 30 → credited[29] = 75  [pending]  бои есть, вливания не было
-//     цикл 31 → credited[30] = 116 [fc]       вливание измерено
-//     Replay: бои в 29 и 31, в 30 — нет
-// Раз в цикле 30 он не играл, заработать там было нечего: 116 принадлежат
-// циклу 29, который как раз «ждёт начисления».
-// Условия переноса намеренно жёсткие — нужны положительные улики с обеих
-// сторон, потому что отсутствие боёв само по себе НЕ доказывает отсутствие
-// логина (можно зайти и не играть):
-//   1. цикл-получатель измерен ветками fc/flat и НЕ имеет боёв по Replay;
-//   2. ближайший предыдущий цикл помечен PS_PENDING — то есть про него
-//      точно известно, что бои были, а вливание не случилось.
-// Только тогда перенос обоснован.
-function reattributeDelayedInflow_(history, statusMap, methodMap, reviewItems,
-                                   replaySeen, currentCycle) {
-  const cs = Object.keys(history).map(Number).sort(function (a, b) { return a - b; });
-  cs.forEach(function (c) {
-    const m = methodMap[c];
-    // Переносим только ПРЯМО ИЗМЕРЕННОЕ вливание (floor<ceil внутри цикла).
-    // Значение ветки flat выведено из уравнения баланса, а не наблюдено:
-    // при опоздавшем вычитании оно равно выпавшему и к заработку отношения
-    // не имеет. Перенос такого числа на цикл с боями делает артефакт
-    // неотличимым от правды — 170 очков из воздуха на c29.
-    // Замер на продакшене: из 27 переносов источник flat был у одного.
-    if (m !== 'fc') return;
-    if (!history[c]) return;                          // нечего переносить
-    if (replaySeen[c]) return;                        // в этом цикле играл — значит его и есть
-
-    // ближайший предыдущий цикл, ждущий начисления
-    let donor = null;
-    for (let k = c - 1; k >= c - 3 && k >= cs[0]; k--) {
-      if (statusMap[k] === PS_PENDING) { donor = k; break; }
-      if (history[k]) break;                          // наткнулись на непустой — дальше не идём
-    }
-    if (donor === null) return;
-
-    const moved = history[c];
-    history[donor]   = moved;
-    statusMap[donor] = PS_OK;
-    methodMap[donor] = m + '←' + c;
-    history[c]       = 0;
-    statusMap[c]     = PS_OK;
-    methodMap[c]     = 'noplay';
-
-    // убираем мнимую строку из Review — вопрос закрыт
-    for (let i = reviewItems.length - 1; i >= 0; i--) {
-      if (reviewItems[i].cycle === donor) reviewItems.splice(i, 1);
-    }
-    if (currentCycle - donor <= POINTS_HISTORY_CYCLES) {
-      reviewItems.push({
-        cycle: donor, status: PS_OK,
-        reason: 'Начисление пришло с опозданием: вливание ' + moved + ' наблюдалось в ' +
-                'цикле ' + (c + 1) + ', но в цикле ' + c + ' боёв не было, а в ' + donor +
-                ' — были. Очки отнесены к циклу ' + donor + '.',
-        deltaTotal: moved, suggested: moved, replayConfirmed: true,
-        resolution: 'journal',   // решать нечего: suggested === deltaTotal
-      });
-    }
-  });
 }
 
 // ───────────────────────────────────────────────────────────────
@@ -351,7 +121,7 @@ function mergeReplaySeen_(prevStr, freshMap, fullyCovered) {
 
 
 // ───────────────────────────────────────────────────────────────
-//  4. АДАПТЕР — форма результата, которую читают Report и Player Detail
+//  4. ОЧКИ ИГРОКА — единственный вход для таблицы, карточки и ручного разбора
 // ───────────────────────────────────────────────────────────────
 
 // Сверка баланса окна. total обязан равняться сумме POINTS_HISTORY_CYCLES
@@ -363,9 +133,10 @@ function mergeReplaySeen_(prevStr, freshMap, fullyCovered) {
 // подтверждены игровыми эталонами (потеря на клампе, опоздавшее вычитание,
 // вливание за цикл вне окна, перенесённая пустышка).
 // Знак разделяет классы, но НЕ указывает виновный цикл:
-//   минус — движок потерял то, что в total есть (кламп);
-//   плюс  — движок засчитал то, чего в total нет (опоздавшее вычитание,
-//           вливание за цикл вне окна, перенесённая пустышка).
+//   минус — по циклам меньше, чем в total (заниженная ручная правка,
+//           неразложенный остаток слипшихся вливаний);
+//   плюс  — по циклам больше, чем в total (завышенная ручная правка,
+//           вливание за цикл вне окна).
 // Различить без Replay и эталона нельзя, поэтому suggested не выставляем:
 // выдуманное число здесь хуже видимого пробела (knowledge.md §10, п. 5).
 // Слепое пятно: сдвиг атрибуции внутри окна суммы не меняет — перенос очков
@@ -396,9 +167,8 @@ function checkWindowBalance_(pts, history, statusMap, currentCycle, reviewItems)
             POINTS_HISTORY_CYCLES + ' циклов ' + (wsum - pending) + ' против total ' +
             total + '. ' +
             (residual < 0
-              ? 'Движок потерял очки — вероятно, между двумя вливаниями не было верного снимка, и лишнее сверх 360 отброшено.'
-              : 'Движок засчитал лишнее — опоздавшее вычитание, вливание за цикл вне ' +
-                'окна или перенесённая пустышка.') +
+              ? 'Часть очков не разложена по циклам: ручная правка меньше настоящего значения либо между вливаниями не было верного снимка.'
+              : 'По циклам вышло больше, чем в total: ручная правка больше настоящего значения либо очки относятся к циклу вне окна.') +
             ' Виновный цикл из суммы не выводится: нужна история наград из игры.',
     deltaTotal: residual, suggested: '', replayConfirmed: false,
     // Отдельный resolution, а не needs-game-data: строка относится ко ВСЕМУ
@@ -409,80 +179,62 @@ function checkWindowBalance_(pts, history, statusMap, currentCycle, reviewItems)
   });
 }
 
-// Обёртка над computePointsFloorCeil_: приводит результат к форме, которую
-// ждут Report и Player Detail. Они читают AL.POINTS_HISTORY и о внутреннем
-// устройстве движка ничего не знают — движок можно менять, не трогая их.
-//   snaps              — сырые строки Snapshots (индексы SC), отсортированы по ts
-//   existingHistory    — только PS_MANUAL-записи (ручные правки офицера)
-//   existingStatusMap  — их статусы
-//   replaySeen         — {cycle: battles}, накопленные подтверждения
-function computePointsHistoryV4_(snaps, existingHistory, existingStatusMap, replaySeen) {
-  const manualHist   = Object.assign({}, existingHistory || {});
-  const manualStatus = Object.assign({}, existingStatusMap || {});
+// Всё, что расчёт знает об игроке. alRow — строка Activity Log или null, rows —
+// его снимки по возрастанию времени, exit — уход из alumniExits_.
+//   cut    — возвращение в полк (rejoinCut_) или null: уход обнуляет total, поэтому
+//            в snaps только текущее членство;
+//   manual — {цикл: очки} со статусом PS_MANUAL; автоматические значения сюда не
+//            входят и считаются заново.
+function playerPointsInput_(alRow, rows, exit) {
+  const cut = rejoinCut_(rows, exit), al = alRow || [], manual = {};
+  const hist = decodePointsHistory_(sanitizePointsHistory_(al[AL.POINTS_HISTORY]));
+  const stat = decodeCycleStatus_(al[AL.POINTS_CYCLE_STATUS] || '');
+  Object.keys(stat).forEach(function (c) { if (stat[c] === PS_MANUAL && hist[c] !== undefined) manual[c] = hist[c]; });
+  return {
+    cut: cut, manual: manual, lastSeen: al[AL.SEEN] || '',
+    snaps: cut === null ? rows : rows.filter(function (r) { const d = parseSnapTs_(r[SC.TS]); return d && d.getTime() >= cut.ts; }),
+    // Накопитель — основной источник; скользящее окно REPLAY_BATTLES — запасной,
+    // пока накопитель не наполнился.
+    seen: Object.assign(decodeReplayBattlesSafe_(al[AL.REPLAY_BATTLES]), decodeReplayBattlesSafe_(al[AL.REPLAY_SEEN_CYCLES])),
+  };
+}
 
-  if (!snaps || snaps.length < 2) {
-    return { history: manualHist, statusMap: manualStatus, pointsLifetime: 0,
+// Очки игрока по циклам: x — из playerPointsInput_. Правки офицера главнее
+// расчёта, иначе пересчёт затирал бы их каждый прогон.
+function computePlayerPoints_(x, currentCycle) {
+  const manual = x.manual || {}, manualStatus = {};
+  Object.keys(manual).forEach(function (c) { manualStatus[c] = PS_MANUAL; });
+  if (!x.snaps || x.snaps.length < 2) {
+    return { history: Object.assign({}, manual), statusMap: manualStatus, methodMap: {}, notes: [], pointsLifetime: 0,
              lastProcCycle: 0, lastProcTotal: 0, startCycle: 0, initialTotal: 0,
              cyclesLifetime: 0, status: PS_PENDING, reviewItems: [] };
   }
 
-  const pts = snaps.map(function (r) {
-    return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0,
-             ts: tsToStr_(r[SC.TS]) };
-  }).filter(function (s) { return !isNaN(s.cycle); });
+  const pts = x.snaps.map(function (r) { return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0 }; })
+    .filter(function (s) { return !isNaN(s.cycle); });
+  const joined = joinDateMs_(x.snaps[x.snaps.length - 1][SC.JOIN]), rated = pointsLedgerRated_(x.snaps);
+  const led = computePointsLedger_(pts, x.seen, currentCycle, manual,
+    joined === null ? 0 : getCycleNumber(new Date(joined)), pointsLedgerSettled_(x, rated), rated);
+  const history = Object.assign({}, led.history, manual), statusMap = Object.assign({}, led.statusMap, manualStatus);
 
-  const currentCycle = getCycleNumber(new Date());
-  const res = computePointsFloorCeil_(pts, replaySeen || {}, currentCycle);
+  // После правок: офицерское значение тоже обязано сходиться с total.
+  checkWindowBalance_(pts, history, statusMap, currentCycle, led.reviewItems);
+  // Цикл с правкой вопросов не вызывает: строка предлагала бы «исправить» уже
+  // принятое. У строки баланса cycle — метка окна, поэтому она остаётся.
+  const reviewItems = led.reviewItems.filter(function (it) { return it.scope === 'window' || manual[it.cycle] === undefined; });
 
-  // Ручные правки офицера имеют приоритет над расчётом — иначе пересчёт
-  // затирал бы их каждый прогон (ровно то, ради чего существует PS_MANUAL).
-  const history   = Object.assign({}, res.history);
-  const statusMap = Object.assign({}, res.statusMap);
-  Object.keys(manualHist).forEach(function (c) {
-    history[c]   = manualHist[c];
-    statusMap[c] = PS_MANUAL;
-  });
-
-  // Якорь: самый ранний цикл и total его самого раннего снимка (earliest,
-  // не max — см. golden #2).
-  let startCycle = pts[0].cycle, initialTotal = pts[0].total;
-  pts.forEach(function (s) {
-    if (s.cycle < startCycle) { startCycle = s.cycle; initialTotal = s.total; }
-  });
-
-  const cyclesWithPoints = Object.keys(history).filter(function (c) {
-    return history[c] !== undefined;
-  });
-  let pointsLifetime = 0;
-  cyclesWithPoints.forEach(function (c) { pointsLifetime += (history[c] || 0); });
-
-  // Сверка баланса — после применения ручных правок: офицерское значение
-  // тоже обязано сходиться с total, иначе правка сама внесла ошибку.
-  checkWindowBalance_(pts, history, statusMap, currentCycle, res.reviewItems);
-
-  // Цикл с ручной правкой офицера вопросов больше не вызывает: значение
-  // принято человеком и переживает пересчёт. Строка Review на него — не
-  // просто шум, а вредный шум: она показывает старую расчётную прикидку
-  // (pending 210 при принятых 360) и предлагает «исправить»
-  // уже правильное значение. Строка баланса не фильтруется: её cycle —
-  // метка окна, а не адрес виновника.
-  const reviewItems = (res.reviewItems || []).filter(function (it) {
-    return it.scope === 'window' || manualStatus[it.cycle] !== PS_MANUAL;
-  });
-
-  const done = cyclesWithPoints.map(Number).sort(function (a, b) { return b - a; });
-  const lastProcCycle = done.length ? done[0] : 0;
+  // Якорь: самый ранний цикл и total его самого раннего снимка, а не максимум.
+  let start = pts[0];
+  pts.forEach(function (s) { if (s.cycle < start.cycle) start = s; });
+  const cycles = Object.keys(history).map(Number), lastProcCycle = cycles.length ? Math.max.apply(null, cycles) : 0;
   let lastProcTotal = 0;
   pts.forEach(function (s) { if (s.cycle === lastProcCycle + 1) lastProcTotal = Math.max(lastProcTotal, s.total); });
 
-  const anyEstimated = Object.keys(statusMap).some(function (c) { return statusMap[c] === PS_ESTIMATED; });
-  const status = anyEstimated ? PS_ESTIMATED : PS_OK;
-
-  return { history: history, statusMap: statusMap, pointsLifetime: pointsLifetime,
+  return { history: history, statusMap: statusMap, methodMap: led.methodMap, notes: led.notes, reviewItems: reviewItems,
+           pointsLifetime: cycles.reduce(function (s, c) { return s + (history[c] || 0); }, 0),
            lastProcCycle: lastProcCycle, lastProcTotal: lastProcTotal,
-           startCycle: startCycle, initialTotal: initialTotal,
-           cyclesLifetime: cyclesWithPoints.length, status: status,
-           reviewItems: reviewItems };
+           startCycle: start.cycle, initialTotal: start.total, cyclesLifetime: cycles.length,
+           status: cycles.some(function (c) { return statusMap[c] === PS_ESTIMATED; }) ? PS_ESTIMATED : PS_OK };
 }
 
 

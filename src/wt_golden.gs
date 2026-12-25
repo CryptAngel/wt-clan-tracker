@@ -1,12 +1,12 @@
 // ═══════════════════════════════════════════════════════════════
 // WT CLAN TRACKER — wt_golden.gs
-// Золотые сценарии движка очков floor/ceil: 14 сценариев, 58 проверок.
+// Золотые сценарии расчёта очков (computePlayerPoints_): 14 сценариев, 58 проверок.
 // ═══════════════════════════════════════════════════════════════
 // Правила этого файла:
 //   • ничего не читает из таблицы и ничего в неё не пишет — только
 //     синтетика, поэтому запускать можно в любой момент;
 //   • циклы задаются ПАРАМИ [floor, ceil], а не одним снимком: иначе
-//     floor == ceil всегда и основная ветка не задействуется;
+//     floor == ceil всегда и вливание не измеряется напрямую;
 //   • числа взяты из продакшена и сверены с историей наград в игре, но ников
 //     здесь нет: движок получает снимки, а не ник, поэтому случай описан
 //     циклами и числами;
@@ -40,8 +40,18 @@ function runGoldenScenariosV4() {
     return out;
   }
 
+  // Тот же вход, что у таблицы: строки Snapshots, накопитель Replay, правки.
+  function points(pts, seen, currentCycle, manual) {
+    const rows = pts.map(function (s) {
+      const r = new Array(SC_COLS).fill('');
+      r[SC.TS] = s.ts; r[SC.CYCLE] = s.cycle; r[SC.TOTAL] = s.total;
+      return r;
+    });
+    return computePlayerPoints_({ snaps: rows, seen: seen, lastSeen: '', manual: manual || {} }, currentCycle);
+  }
+
   Logger.log('════════════════════════════════════════');
-  Logger.log('GOLDEN V4 — floor/ceil движок');
+  Logger.log('GOLDEN V4 — книга вливаний');
   Logger.log('════════════════════════════════════════');
 
   // ── 1. Рваная активность, сверено с игрой поциклово ──
@@ -51,7 +61,7 @@ function runGoldenScenariosV4() {
   {
     const s = snapsFC({25:[3564,3853], 26:[3493,3773], 27:[3413,3726],
                        28:[3366,3473], 29:[3113,3175], 30:[2840,2977], 31:[2617,2850]});
-    const r = computePointsFloorCeil_(s, {}, 32);
+    const r = points(s, {}, 32);
     eq('credited[24] (игра: 289)', r.history[24], 289);
     eq('credited[25] (игра: 280)', r.history[25], 280);
     eq('credited[26] (игра: 313 — legacy давал 116)', r.history[26], 313);
@@ -72,7 +82,7 @@ function runGoldenScenariosV4() {
     const p = {};
     for (let c = 10; c <= 20; c++) p[c] = [3600, 3960];  // окно набирается
     for (let c = 21; c <= 26; c++) p[c] = [3960, 3960];  // плоско на потолке
-    const r = computePointsFloorCeil_(snapsFC(p), {}, 27);
+    const r = points(snapsFC(p), {}, 27);
     eq('credited[19] (fc, измерено)', r.history[19], 360);
     eq('credited[20] (первый плоский)', r.history[20], 360);
     eq('credited[25] (глубоко в плато — НЕ 0)', r.history[25], 360);
@@ -89,7 +99,7 @@ function runGoldenScenariosV4() {
                14:[3600,3960], 15:[3600,3960], 16:[3600,3960], 17:[3600,3960],
                18:[3600,3960], 19:[3600,3960], 20:[3600,3960],
                21:[3600,3600], 22:[3240,3240], 23:[2880,2880], 24:[2520,2520]};
-    const r = computePointsFloorCeil_(snapsFC(p), {}, 25);
+    const r = points(snapsFC(p), {}, 25);
     eq('credited[19] (ещё играл)', r.history[19], 360);
     eq('credited[21] (перестал — total падает)', r.history[21], 0);
     eq('credited[22] (продолжает падать)', r.history[22], 0);
@@ -102,7 +112,7 @@ function runGoldenScenariosV4() {
   // «K.эфф 130%» (значения 720/659/3960 в legacy) исчезает by design.
   Logger.log('\n4. Конфликт >360 невозможен by design');
   {
-    const r = computePointsFloorCeil_(
+    const r = points(
       snapsFC({5:[0,100], 6:[100,900], 7:[900,1000]}), {}, 8);
     eq('credited[5] клампится в 360', r.history[5], 360);
     eq('все значения в [0,360]',
@@ -120,7 +130,7 @@ function runGoldenScenariosV4() {
     const p = {10:[0,200]};
     for (let c = 11; c <= 16; c++) p[c] = [200*(c-10), 200*(c-9)];
     p[18] = [1600, 1600];              // цикл 17 отсутствует, плоско
-    const r = computePointsFloorCeil_(snapsFC(p), {}, 19);
+    const r = points(snapsFC(p), {}, 19);
     eq('credited[17] помечен', r.statusMap[17], PS_ESTIMATED);
     eq('причина — разрыв',
        r.reviewItems.some(function (i) { return i.cycle === 17 && i.reason.indexOf('Разрыв') === 0; }), true);
@@ -134,8 +144,8 @@ function runGoldenScenariosV4() {
     // floor первого цикла = 0 → предыстории нет, выпадать нечему, поэтому
     // без Replay ноль достоверен и в Review не идёт.
     const p = {10:[0,0], 11:[0,0], 12:[0,0]};
-    const noReplay = computePointsFloorCeil_(snapsFC(p), {}, 13);
-    const withRep  = computePointsFloorCeil_(snapsFC(p), {11: 14}, 13);
+    const noReplay = points(snapsFC(p), {}, 13);
+    const withRep  = points(snapsFC(p), {11: 14}, 13);
     eq('без Replay — тихий 0', noReplay.statusMap[11], PS_OK);
     eq('с Replay — помечен как мнимое', withRep.statusMap[11], PS_PENDING);
     eq('мнимое значение = боёв × ставку',
@@ -151,7 +161,7 @@ function runGoldenScenariosV4() {
   Logger.log('\n7. Неполное окно не даёт ложных флагов');
   {
     const p = {20:[0,100], 21:[100,100], 22:[100,100]};
-    const r = computePointsFloorCeil_(snapsFC(p), {}, 23);
+    const r = points(snapsFC(p), {}, 23);
     eq('credited[21] не помечен', r.statusMap[21], PS_OK);
     eq('Review пуст', r.reviewItems.length, 0);
   }
@@ -159,13 +169,7 @@ function runGoldenScenariosV4() {
   // ── 8. Ручные правки офицера переживают пересчёт ──
   Logger.log('\n8. PS_MANUAL сохраняется');
   {
-    // Адаптер принимает СЫРЫЕ строки Snapshots (индексы SC), а не объекты
-    const raw = [];
-    [[20,0],[20,100],[21,100],[21,200],[22,200],[22,300]].forEach(function (x, i) {
-      raw.push(['2026-01-' + String(i+1).padStart(2,'0') + 'T00:00:00.000Z',
-                x[0], 'T', x[1], 'Private', '01.01.2026', 0]);
-    });
-    const r = computePointsHistoryV4_(raw, {20: 355}, {20: PS_MANUAL}, {});
+    const r = points(snapsFC({20:[0,100], 21:[100,200], 22:[200,300]}), {}, 23, {20: 355});
     eq('ручное значение цело', r.history[20], 355);
     eq('статус manual', r.statusMap[20], PS_MANUAL);
     eq('соседний цикл посчитан', r.history[21], 100);
@@ -188,23 +192,21 @@ function runGoldenScenariosV4() {
     const p = {};
     for (let c = 10; c <= 20; c++) p[c] = [c * 100 - 360, c * 100];
     p[21] = [2000 - 360, 2000 - 360];   // только вычитание, логина не было
-    const r = computePointsFloorCeil_(snapsFC(p), {20: 12}, 22);
+    const r = points(snapsFC(p), {20: 12}, 22);
     eq('ставит мнимую прикидку', r.history[20], 12 * PENDING_PTS_PER_BATTLE);
     eq('и помечает как непроведённое', r.statusMap[20], PS_PENDING);
     eq('и отдаёт офицеру с Replay',
        r.reviewItems.some(function (i) { return i.cycle === 20 && i.replayConfirmed; }), true);
   }
 
-  // ── 10. Схлопывание циклов: кламп перестал молчать ──
-  // Между двумя вливаниями не было верного снимка, и они сложились:
-  // ceil-floor = 460 при потолке 360. Кламп оставлен (иначе цикл
-  // уедет за MAX_PER_CYCLE), но 100 потерянных очков обязаны попасть в
-  // Review. До правки они исчезали бесшумно — потерю в c31 нашёл только
-  // карантин чистки. Игра дала c30=360, c31=100.
-  Logger.log('\n10. Кламп при схлопывании даёт строку Review');
+  // ── 10. Слипшиеся вливания: 460 за раз ──
+  // Между двумя вливаниями не было верного снимка, и они сложились. Сумма
+  // раскладывается с конца по 360 на цикл, но разбивка — догадка: игра дала
+  // c30=360, c31=100. Поэтому полная сумма обязана попасть в Review.
+  Logger.log('\n10. Слипшиеся вливания дают строку Review');
   {
     const p = {29:[2520,2880], 30:[2880,2880], 31:[2880,2880], 32:[2880,3340]};
-    const r = computePointsFloorCeil_(snapsFC(p), {}, 33);
+    const r = points(snapsFC(p), {}, 33);
     eq('значение клампится до потолка', r.history[31], CONFIG.MAX_PER_CYCLE);
     const it = r.reviewItems.filter(function (i) { return i.cycle === 31; })[0];
     eq('строка Review есть', !!it, true);
@@ -212,44 +214,41 @@ function runGoldenScenariosV4() {
     eq('помечена как требующая эталона', it && it.resolution, 'needs-game-data');
   }
 
-  // ── 11. Окно очков для ветки pending ──
+  // ── 11. Непроведённое вне окна очков ──
   // Вне окна ручное значение всё равно вытеснится при следующей
-  // сериализации, поэтому запрос к офицеру бессмысленен. Ветки
-  // PS_ESTIMATED эту проверку делали всегда, ветка pending — нет:
-  // отсюда вечные строки в Review по циклам старше окна.
+  // сериализации, поэтому запрос к офицеру бессмысленен.
   Logger.log('\n11. pending вне окна не попадает в Review');
   {
     const p = {10:[280,640], 11:[1000,1000], 12:[1000,1000]};
-    const stale = computePointsFloorCeil_(snapsFC(p), {11: 3}, 30);
+    const stale = points(snapsFC(p), {11: 3}, 30);
     eq('статус проставлен', stale.statusMap[11], PS_PENDING);
     eq('значение посчитано', stale.history[11], 3 * PENDING_PTS_PER_BATTLE);
     eq('но строки Review нет', stale.reviewItems.length, 0);
 
-    const fresh = computePointsFloorCeil_(snapsFC(p), {11: 3}, 13);
+    const fresh = points(snapsFC(p), {11: 3}, 13);
     eq('внутри окна строка появляется',
        fresh.reviewItems.some(function (i) { return i.cycle === 11; }), true);
   }
 
-  // ── 12. Переатрибуция переносит только ИЗМЕРЕННОЕ ──
-  // Значение ветки flat выведено из уравнения баланса, а не наблюдено:
-  // при опоздавшем вычитании оно равно выпавшему и к заработку отношения
-  // не имеет. Перенос такого числа на цикл с боями делает артефакт
-  // неотличимым от правды — 170 очков из воздуха на c29.
-  Logger.log('\n12. Переатрибуция: fc переносится, flat — нет');
+  // ── 12. Позднее вливание и позднее вычитание ──
+  // Вливание, измеренное внутри цикла, встаёт на последний цикл с боями.
+  // А если total на границе не изменился только потому, что страница
+  // показала вычитание с опозданием, вливания не было: 170 очков из воздуха
+  // на c29 обязаны исчезнуть, когда вычитание станет видно.
+  Logger.log('\n12. Адрес позднего вливания; позднее вычитание — не вливание');
   {
-    const h = {29: 15, 31: 170}, st = {29: PS_PENDING, 31: PS_OK};
-    const me = {29: 'pending', 31: 'fc'};
-    reattributeDelayedInflow_(h, st, me, [], {29: 2}, 32);
-    eq('измеренное уехало донору', h[29], 170);
-    eq('источник обнулён', h[31], 0);
-    eq('и помечен noplay', me[31], 'noplay');
-
-    const h2 = {29: 15, 31: 170}, st2 = {29: PS_PENDING, 31: PS_OK};
-    const me2 = {29: 'pending', 31: 'flat'};
-    reattributeDelayedInflow_(h2, st2, me2, [], {29: 2}, 32);
-    eq('выведенное НЕ переносится', h2[31], 170);
-    eq('pending остался pending', st2[29], PS_PENDING);
-    eq('и сохранил свою прикидку', h2[29], 15);
+    const late = points(snapsFC({28:[0,100], 29:[100,100], 30:[100,100], 31:[100,100], 32:[100,270]}), {27: 3, 29: 2}, 33);
+    eq('измеренное уехало донору', late.history[29], 170);
+    eq('источник обнулён', late.history[31], 0);
+    eq('адрес перенесён с цикла 31', late.methodMap[29], 'fc←31');
+    // c19 = 170 должны выпасть на границе c31, а страница показала это позже.
+    const p = {20:[0,170]};
+    for (let c = 21; c <= 31; c++) p[c] = [170, 170];
+    p[32] = [0, 0];
+    const stale = points(snapsFC(p), {19: 4, 29: 2}, 32);
+    eq('выведенное НЕ переносится', stale.history[31] + stale.history[30], 0);
+    eq('pending остался pending', stale.statusMap[29], PS_PENDING);
+    eq('и сохранил свою прикидку', stale.history[29], 30);
   }
 
   // ── 13. Баланс окна: pending вычитается ──
@@ -271,9 +270,8 @@ function runGoldenScenariosV4() {
   }
 
   // ── 14. Баланс окна: обе стороны расхождения ──
-  // Знак разделяет классы: минус — движок потерял то, что в total есть
-  // (кламп); плюс — засчитал то, чего в total нет (опоздавшее вычитание,
-  // вливание за цикл вне окна, перенесённая пустышка). Виновный цикл из
+  // Знак разделяет классы: минус — по циклам меньше, чем в total; плюс —
+  // больше (ручная правка, вливание за цикл вне окна). Виновный цикл из
   // суммы не выводится, поэтому suggested пуст — выдуманное число здесь
   // хуже видимого пробела.
   Logger.log('\n14. Баланс окна ловит завышение и потерю');

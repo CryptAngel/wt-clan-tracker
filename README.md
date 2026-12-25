@@ -8,7 +8,7 @@ many activity points each member earned in every 3-day cycle, and turns that
 into a report officers can act on: who carries the squadron, who has gone
 quiet, and who is a kick candidate.
 
-> Version 4.2.27. The in-sheet UI and the documentation in [`docs/`](docs/)
+> Version 4.2.28. The in-sheet UI and the documentation in [`docs/`](docs/)
 > are in Russian; code comments are mostly Russian.
 
 <!-- Screenshot: 📊 Report — main table with K.eff, battles, sparkline -->
@@ -22,10 +22,10 @@ quiet, and who is a kick candidate.
   day, including checkpoints right before and after each cycle boundary.
 - **Points per cycle** — the in-game counter only shows an 11-cycle total that
   moves by two independent events (expiry and a login-time top-up). The
-  floor/ceil engine measures each cycle's points from the lowest and highest
-  total inside that cycle and flags what it cannot measure; where replays
-  prove play but the total shows nothing, it puts a marked estimate
-  (battles × 15) for an officer to review.
+  tracker measures every top-up from the lowest and highest total inside a
+  cycle, assigns it to the last cycle played (by replays and squadron rating)
+  and checks the assignment when that cycle expires. What it cannot measure is
+  flagged; battles without points yet get a marked estimate (battles × 15).
 - **📊 Report** — K.eff (weighted activity over the last three cycles), points
   for the last cycles, battles in the window split by mode, last seen online,
   a sparkline, and a **kick candidates** block (two zero cycles in a row or
@@ -85,7 +85,7 @@ of each module.
 
 | Topic | Where |
 |---|---|
-| Game model: what the total is, how it moves, why cycles are measured by floor/ceil | [`docs/knowledge.md`](docs/knowledge.md) §1, §4 |
+| Game model: what the total is, how it moves, how points are assigned to cycles | [`docs/knowledge.md`](docs/knowledge.md) §1, §4 |
 | Files, sheets, menu, Config, Script Properties, modules | [`docs/knowledge.md`](docs/knowledge.md) §2 |
 | Replay API, battles, last seen | [`docs/knowledge.md`](docs/knowledge.md) §5 |
 | Report layout and kick candidates | [`docs/knowledge.md`](docs/knowledge.md) §11 |
@@ -160,8 +160,8 @@ src/                    Apps Script project (pushed by clasp)
   Code.gs               core: schema, snapshots, Report, Config, menu, triggers, modules
   wt_config.gs          VERSION and settings
   wt_collector.gs       data collection: squadron page, profiles, Replay API, proxy pool
-  wt_points.gs          points engine (floor/ceil)
-  wt_points_ledger.gs   next points engine, compared with the current one in the log only
+  wt_points.gs          player points: input, result, window balance check
+  wt_points_ledger.gs   points engine (ledger of top-ups)
   wt_maintenance.gs     storage and cleanup
   wt_manual.gs          tools run by hand from the editor
   wt_golden.gs          golden scenarios for the points engine

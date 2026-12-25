@@ -98,7 +98,7 @@ function verifyAgainstGameRefs() {
       const want = GAME_REFS[nick][c];
       const got  = hist[c];
       const st   = stat[c] || '';
-      if (st === PS_PENDING) return;
+      if (st === PS_PENDING || st === PS_WAITING) return;
       compared++;
       if (got === want) { ok++; return; }
       diffs.push({ nick: nick, cycle: c, game: want,
@@ -187,9 +187,9 @@ function verifySchemaStage0() {
  *   1. Raw Snapshots (cycle → max total), sorted
  *   2. Cached Activity Log fields (start_cycle, initial_total, last_proc_cycle,
  *      points_history, cycles_lifetime, status)
- *   3. FRESH recompute via computePointsHistoryV4_(snaps, {}, {}, replaySeen) — i.e.
- *      what the engine calculates RIGHT NOW from raw Snapshots alone, totally
- *      ignoring whatever is cached in Activity Log
+ *   3. FRESH recompute via computePlayerPoints_ — what the engine calculates
+ *      RIGHT NOW from raw Snapshots, on the same input as recalcAllPoints_ and
+ *      Player Detail; of the cached values only officer corrections are used
  *   4. Side-by-side: cached history vs fresh history for the last 6 cycles
  *   5. What 📊 Report's c0/c1/c2 extraction (rebuildReport_ logic, replicated
  *      here exactly) would show using EACH of the two histories — this
@@ -207,7 +207,7 @@ function auditPlayersDeep() {
   const allSnaps = snapshotHistoryRows_(ss);
   const alLR = alSh.getLastRow();
   const alData = alLR > 1 ? alSh.getRange(2, 1, alLR-1, AL_COLS).getValues() : [];
-  const alByNick = {};
+  const alByNick = {}, exits = alumniExits_(ss);
   alData.forEach(r => { alByNick[r[AL.NICK]] = r; });
   // Determine currentCycle the same way rebuildReport_ does — from the
   // latest snapshot's own cycle value, not wall-clock time. Sort explicitly —
@@ -266,15 +266,12 @@ function auditPlayersDeep() {
                ', initialTotal=' + al[AL.INITIAL_TOTAL] + ', lastProcCycle=' + al[AL.LAST_PROC_CYCLE] +
                ', cyclesLifetime=' + al[AL.CYCLES_LIFETIME]);
     Logger.log('   points_history (raw): ' + (al[AL.POINTS_HISTORY] || '(пусто)'));
-    // 3. Свежий пересчёт — кэш points_history игнорируется полностью, считаем
-    //    боевым ядром floorceil. Replay берём из строки AL: без него ветка
-    //    pending не сработает, и «свежий» разошёлся бы с продакшеном там, где
-    //    расхождения нет — инструмент показывал бы ложную тревогу.
-    const replaySeenFresh = Object.assign(
-      decodeReplayBattlesSafe_(al[AL.REPLAY_BATTLES]),
-      decodeReplayBattlesSafe_(al[AL.REPLAY_SEEN_CYCLES]));
-    const fresh = computePointsHistoryV4_(snaps, {}, {}, replaySeenFresh);
-    Logger.log('3. Свежий пересчёт (игнорируя кэш):');
+    // 3. Свежий пересчёт — на том же входе, что и таблица: иначе инструмент
+    //    показывал бы расхождение там, где его нет.
+    const x = playerPointsInput_(al, snaps, exits[nick]);
+    if (x.cut) Logger.log('   вернулся в цикле ' + x.cut.cycle + ' (видно по: ' + x.cut.why + '), считаем с возвращения');
+    const fresh = computePlayerPoints_(x, getCycleNumber(new Date()));
+    Logger.log('3. Свежий пересчёт (из кэша только ручные правки):');
     Logger.log('   startCycle=' + fresh.startCycle + ', initialTotal=' + fresh.initialTotal +
                ', lastProcCycle=' + fresh.lastProcCycle + ', cyclesLifetime=' + fresh.cyclesLifetime +
                ', status=' + fresh.status);
@@ -354,12 +351,12 @@ function floorCeilAudit() {
  *
  * Ничего не пишет: ни в листы, ни в Activity Log. Только Logger.
  *
- * Повторяет цикл runPointsRecalculation один в один — тот же отбор снимков,
- * тот же replaySeen, та же боевая computePointsHistoryV4_ — и отвечает на три
+ * Повторяет цикл runPointsRecalculation один в один — тот же вход
+ * (playerPointsInput_), тот же computePlayerPoints_ — и отвечает на три
  * вопроса, ради которых план ждёт данных:
  *
  *   1. сколько строк Review закрывает каждое правило и сколько остаётся;
- *   2. где кламп ceil-floor > MAX_PER_CYCLE реально теряет очки;
+ *   2. где вливания слиплись (ceil-floor > MAX_PER_CYCLE) и разбивка — догадка;
  *   3. выдерживает ли правило passed-by проверку глазами.
  *
  * Движок здесь не воспроизводится — он вызывается. Поэтому расхождение
@@ -375,45 +372,22 @@ function validateReviewPlan() {
   const roster   = {};
   getLatestNicks_(ss).forEach(function (n) { roster[n] = true; });
   const currentCycle = getCycleNumber(new Date());
-  // Снимки по никам одним проходом: filter внутри цикла по игрокам давал бы
-  // O(n·m) на 8k строк и 122 игроках.
-  const snapsByNick = {};
-  allSnaps.forEach(function (r) {
-    const n = r[SC.NICK];
-    if (!snapsByNick[n]) snapsByNick[n] = [];
-    snapsByNick[n].push(r);
-  });
+  const snapsByNick = snapshotsByNick_(allSnaps), exits = alumniExits_(ss);
   const tally  = { open: 0, stale: 0, left: 0, passedBy: 0, journal: 0, needsGame: 0 };
   const clamps = [], passed = [], open = [];
   alogData.forEach(function (alRow) {
     const nick  = alRow[AL.NICK];
-    const snaps = (snapsByNick[nick] || []).sort(function (a, b) {
-      return tsToStr_(a[SC.TS]).localeCompare(tsToStr_(b[SC.TS]));
-    });
-    if (snaps.length < 2) return;
-    const existingHist    = decodePointsHistory_(sanitizePointsHistory_(alRow[AL.POINTS_HISTORY]));
-    const existingStatMap = decodeCycleStatus_(alRow[AL.POINTS_CYCLE_STATUS] || '');
-    const manualHistory   = {}, manualStatusMap = {};
-    Object.keys(existingStatMap).forEach(function (c) {
-      if (existingStatMap[c] === PS_MANUAL && existingHist[c] !== undefined) {
-        manualHistory[parseInt(c)]   = existingHist[parseInt(c)];
-        manualStatusMap[parseInt(c)] = PS_MANUAL;
-      }
-    });
-    const replaySeen = Object.assign(
-      decodeReplayBattlesSafe_(alRow[AL.REPLAY_BATTLES]),
-      decodeReplayBattlesSafe_(alRow[AL.REPLAY_SEEN_CYCLES]));
-    const pts = snaps.map(function (r) {
-      return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0,
-               ts: tsToStr_(r[SC.TS]) };
-    }).filter(function (s) { return !isNaN(s.cycle); });
-    const res = computePointsFloorCeil_(pts, replaySeen, currentCycle);
-    const fc  = buildFloorCeil_(pts);
+    const x = playerPointsInput_(alRow, snapsByNick[nick] || [], exits[nick]);
+    if (x.snaps.length < 2) return;
+    const res = computePlayerPoints_(x, currentCycle);
+    const fc  = buildFloorCeil_(x.snaps.map(function (r) {
+      return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0 };
+    }));
     Object.keys(fc).map(Number).forEach(function (c) {
       const span = fc[c].ceil - fc[c].floor;
       if (span > CONFIG.MAX_PER_CYCLE && (c - 1) < currentCycle) {
         clamps.push(nick + ' c' + (c - 1) + ': span=' + span +
-                    ' потеряно ' + (span - CONFIG.MAX_PER_CYCLE));
+                    ', разнесено по соседним циклам ' + (span - CONFIG.MAX_PER_CYCLE));
       }
     });
     // Последний цикл с прямым измерением вливания — опора правила passed-by.
@@ -422,7 +396,7 @@ function validateReviewPlan() {
       .forEach(function (c) { if ((res.methodMap || {})[c] === 'fc') lastFc = c; });
     (res.reviewItems || []).forEach(function (it) {
       const stale = (currentCycle - it.cycle) > POINTS_HISTORY_CYCLES;
-      if (it.status === PS_OK)                      { tally.journal++;  return; }
+      if (it.resolution === 'journal')              { tally.journal++;  return; }
       if (stale)                                    { tally.stale++;    return; }
       if (!roster[nick])                            { tally.left++;     return; }
       if (it.status === PS_PENDING && lastFc !== null && lastFc > it.cycle + 3) {
@@ -430,7 +404,7 @@ function validateReviewPlan() {
         passed.push(nick + ' c' + it.cycle + ' → позднее fc на c' + lastFc);
         return;
       }
-      if (it.status === PS_ESTIMATED && String(it.reason).indexOf('выпавшее') >= 0) {
+      if (it.resolution === 'needs-game-data') {
         tally.needsGame++;
         open.push(nick + ' c' + it.cycle + ' [нужна история наград]');
         return;
@@ -445,7 +419,7 @@ function validateReviewPlan() {
   Logger.log('закрывается: stale=' + tally.stale + ' left=' + tally.left +
              ' passed-by=' + tally.passedBy + ' journal=' + tally.journal);
   Logger.log('остаётся открытыми: ' + tally.open + ' + нужна игра: ' + tally.needsGame);
-  Logger.log('\n─── КЛАМПЫ (' + clamps.length + ')\n' + clamps.join('\n'));
+  Logger.log('\n─── СЛИПШИЕСЯ ВЛИВАНИЯ (' + clamps.length + ')\n' + clamps.join('\n'));
   Logger.log('\n─── PASSED-BY (' + passed.length + ')\n' + passed.join('\n'));
   Logger.log('\n─── ОСТАЮТСЯ В ЛИСТЕ (' + open.length + ')\n' + open.join('\n'));
 }
@@ -453,19 +427,19 @@ function probePassedBy() {
   const nick = MANUAL_NICK;
   if (!nick) { Logger.log('MANUAL_NICK пуст — впиши ник в начале wt_manual.gs.'); return; }
   const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const snaps = snapshotHistoryRows_(ss, { nick });
-  const pts = snaps.map(function (r) {
-    return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0,
-             ts: tsToStr_(r[SC.TS]) };
-  }).filter(function (s) { return !isNaN(s.cycle); });
-  const fc  = buildFloorCeil_(pts);
-  const res = computePointsFloorCeil_(pts, {}, getCycleNumber(new Date()));
-  Logger.log('methodMap есть: ' + !!res.methodMap);
+  const alSh = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
+  const al = alSh.getRange(2, 1, Math.max(1, alSh.getLastRow() - 1), AL_COLS).getValues()
+    .filter(function (r) { return r[AL.NICK] === nick; })[0];
+  const x = playerPointsInput_(al, snapshotHistoryRows_(ss, { nick }), alumniExits_(ss)[nick]);
+  const fc  = buildFloorCeil_(x.snaps.map(function (r) {
+    return { cycle: parseInt(r[SC.CYCLE]), total: parseInt(r[SC.TOTAL]) || 0 };
+  }));
+  const res = computePlayerPoints_(x, getCycleNumber(new Date()));
   Object.keys(fc).map(Number).sort(function (a, b) { return a - b; }).forEach(function (c) {
     Logger.log('c' + c + ' floor=' + fc[c].floor + ' ceil=' + fc[c].ceil +
                '  → credited c' + (c - 1) +
                ' pts=' + res.history[c - 1] +
-               ' method=' + (res.methodMap || {})[c - 1] +
+               ' method=' + res.methodMap[c - 1] +
                ' status=' + res.statusMap[c - 1]);
   });
 }

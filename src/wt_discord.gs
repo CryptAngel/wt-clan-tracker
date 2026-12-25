@@ -1,6 +1,6 @@
 // Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
 // Настройки доступа и публикаций — docs/discord.md.
-const DISCORD_VERSION = '4.2.12';
+const DISCORD_VERSION = '4.2.13';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -1208,7 +1208,8 @@ function discordKickLines_(ss, cache, now) {
     lines.push('✅ Кандидатов нет.');
     return lines;
   }
-  // Полей guide, dark, sqb нет в кэше, собранном до 4.2.27: строки уходят без них.
+  // Полей guide, dark, sqb нет в кэше, собранном до 4.2.27, wait — до 4.2.28 и у
+  // игроков без «ждёт»: строки уходят без них.
   if (cache.guide && cache.guide.length) lines.push(...cache.guide, '');
 
   players.forEach(function (p, i) {
@@ -1220,7 +1221,7 @@ function discordKickLines_(ss, cache, now) {
               : 'K.эфф ниже порога';
     lines.push((i + 1) + '. ' + (p.dark ? '⬛ ' : '') + (DISCORD.BADGE[st] || '') + ' ' + who +
       ' — ' + why + ' · K.эфф ' + pct(p.keff) +
-      ' · пр: ' + cell(p.c2) + '/' + cell(p.c1) + '/' + cell(p.c0) +
+      ' · пр: ' + ['c2', 'c1', 'c0'].map(function (k) { return cell(p[k]) + (p.wait && p.wait[k] ? '⏳' : ''); }).join('/') +
       (p.sqb ? ' · ' + p.sqb : '') +
       (p.battlesNow ? ' · 🎮 в этом цикле боёв: ' + p.battlesNow : '') +
       (p.pending ? ' · _есть мнимые значения_' : ''));

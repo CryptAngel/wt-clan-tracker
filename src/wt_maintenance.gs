@@ -134,8 +134,8 @@ function classifyPlayerCycle_(rows, cycle, currentCycle, anchors, ratingFromMs) 
 
   // ── Карантин 2: span > MAX_PER_CYCLE ──
   // Вливание всегда за один цикл и не может превышать максимум. Превышение =
-  // два вливания, между которыми не было верного снимка; движок отбрасывает
-  // лишнее. Такой цикл должен увидеть офицер.
+  // два вливания, между которыми не было верного снимка; разбивка суммы по
+  // циклам — догадка. Такой цикл должен увидеть офицер.
   const span = vals[vals.length - 1] - vals[0];
   if (span > CONFIG.MAX_PER_CYCLE) {
     flags.push('span=' + span + ' > ' + CONFIG.MAX_PER_CYCLE +

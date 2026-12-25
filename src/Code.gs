@@ -73,7 +73,7 @@ const AL_SCHEMA = [
   'ON_VACATION',         // 23  офицерский флаг отпуска (TRUE/FALSE)
   'REPLAY_SEEN_CYCLES',  // 24  персистентный аккумулятор Replay-подтверждений:
                          //     окно REPLAY_BATTLES скользит (5 циклов) и стирает
-                         //     старые записи, а blind-flat нужен факт «был онлайн»
+                         //     старые записи, а адресу вливания нужен факт «был онлайн»
                          //     спустя произвольное время. Копится, не перезаписывается.
   'BATTLES_MODES',       // 25  бои по режимам и циклам: "31:2/9/1|30:0/5/0"
                          //     тройка = АБ/РБ/СБ. Косая черта, потому что ':' и '|'
@@ -85,7 +85,7 @@ const AL_SCHEMA = [
                          //     Хранится ТОЛЬКО окно C-3..C: иконка считается по
                          //     нему, старое не нужно. Этим колонка отличается от
                          //     REPLAY_SEEN_CYCLES, который копится вечно — он
-                         //     доказывает «был онлайн» для blind-flat (knowledge.md §5).
+                         //     доказывает «был онлайн» для адреса вливания (knowledge.md §5).
 ];
 const AL = AL_SCHEMA.reduce(function (m, n, i) { m[n] = i; return m; }, {});
 const AL_COLS = AL_SCHEMA.length;
@@ -110,6 +110,7 @@ function newRow_(width) {
 // Points status values
 const PS_OK        = 'ok';        // computed from confirmed ΔTotal + points[C-11]
 const PS_PENDING   = 'pending';   // player hasn't logged in yet this cycle
+const PS_WAITING   = 'waiting';   // бой был (виден только по рейтингу полковых), очков ещё нет: в сумме 0
 const PS_ESTIMATED = 'estimated'; // best-effort (initial total non-zero, C-11 unclear)
 const PS_CONFLICT  = 'conflict';  // result outside [0, MAX_PER_CYCLE] — needs review
 const PS_MANUAL    = 'manual';    // officer set this value by hand
@@ -2264,9 +2265,8 @@ function rebuildReport_(ss, historyByNick) {
               const done = Object.keys(ptsHist).map(Number)
                 .filter(function (c) { return c < currentCycle; })
                 .sort(function (a, b) { return b - a; });
-              return { c0: cs[done[0]] === PS_PENDING,
-                       c1: cs[done[1]] === PS_PENDING,
-                       c2: cs[done[2]] === PS_PENDING };
+              const marks = function (st) { return { c0: cs[done[0]] === st, c1: cs[done[1]] === st, c2: cs[done[2]] === st }; };
+              return Object.assign(marks(PS_PENDING), { wait: marks(PS_WAITING) });
             })()};
   });
 
@@ -2354,7 +2354,8 @@ function rebuildReport_(ss, historyByNick) {
       + `DevTools → Network → любой запрос к warthunder.com → Headers → Cookie. `
       + `Пока не обновишь, бои и last_seen считаются по профилям и отстают.`
     : `👤 Профили: ${profFresh}   🎮 Реплеи: ${replayFresh}   ${discordFresh}`
-      + `синим курсивом — ожидается начисление (игрок отыграл, вливание при следующем логине)`;
+      + `синим курсивом — ожидается начисление (игрок отыграл, вливание при следующем логине), `
+      + `0⏳ — бой был, сколько очков придёт, неизвестно`;
 
   const banner = repSh.getRange(4, 1, 1, bannerCols).merge().setValue(freshLabel);
   if (cookiesBad) {
@@ -2452,6 +2453,15 @@ function rebuildReport_(ss, historyByNick) {
         .setFontColor('#3f51b5')
         .setBackground('#e8eaf6');
     }
+    // «Ждёт»: в ячейке остаётся число 0 — по нему считают сумму и правило двух нулей.
+    const waitA1 = [];
+    players.forEach(function (p, i) {
+      const w = (p.pendingCols || {}).wait || {};
+      if (w.c2) waitA1.push('I' + (i + 6));
+      if (w.c1) waitA1.push('J' + (i + 6));
+      if (w.c0) waitA1.push('K' + (i + 6));
+    });
+    waitA1.forEach(function (a) { repSh.getRange(a).setNumberFormat('0"⏳"'); });
 
     players.forEach((p,i) => {
       const row = i + 6;
@@ -2532,6 +2542,7 @@ function rebuildReport_(ss, historyByNick) {
             keff: p.keff, c0: p.c0, c1: p.c1, c2: p.c2,
             newcomer: !!p.newcomerNoShow, onZeros: p.c0 === 0 && p.c1 === 0,
             pending: !!(pc.c0 || pc.c1 || pc.c2),
+            wait: pc.wait && (pc.wait.c0 || pc.wait.c1 || pc.wait.c2) ? pc.wait : undefined,
             battlesNow: rb[currentCycle] || 0,
             dark: !!p.kickDark, sqb: p.kickSqb || '', sqbPlays: p.rating > 0,
           };
@@ -2579,6 +2590,8 @@ function rebuildReport_(ss, historyByNick) {
         ? '🆕 вступил в цикле ' + p.startCycle + (p.rating > 0 ? ', обычных боёв нет, полковые есть' : ', боёв нет')
         : '';
       const last = [price, why].filter(String).join(' · ') || calcTrend_(p.c3, p.c2, p.c1, p.c0);
+      const wait = (p.pendingCols || {}).wait || {};
+      const pts = function (k) { return p[k] === null ? '—' : wait[k] ? p[k] + '⏳' : p[k]; };
 
       repSh.getRange(kickTop+1+i, 12, 1, 4).setNumberFormat('@'); // K.эфф, Бои, Полковые, Онлайн
       repSh.getRange(kickTop+1+i, 6, 1, 1).setNumberFormat('@');  // Цикл.
@@ -2593,9 +2606,7 @@ function rebuildReport_(ss, historyByNick) {
           p.cycles + ' (' + p.cyclesLifetime + ')',
           p.total,
           p.avg !== null ? p.avg : '—',
-          p.c2  !== null ? p.c2  : '—',
-          p.c1  !== null ? p.c1  : '—',
-          p.c0  !== null ? p.c0  : '—',
+          pts('c2'), pts('c1'), pts('c0'),
           Math.round(p.keff * 100) + '%',
           p.battles ? p.battles.text : '—',
           p.squadron || '—',
@@ -2866,20 +2877,11 @@ function updatePlayerDetail_(nick) {
   // Пересчёт добавляет ТОЛЬКО то, чего в кэше нет.
   //
   // Дорого это не стоит: снимки одного игрока уже отфильтрованы выше.
-  let detHist = cachedHist, detStatus = cachedStatus, recomputedFrom = null;
+  let detHist = cachedHist, detStatus = cachedStatus, recomputedFrom = null, returnedIn = null;
   try {
-    const manualHist = {}, manualStat = {};
-    Object.keys(cachedStatus).forEach(function (c) {
-      if (cachedStatus[c] === PS_MANUAL && cachedHist[c] !== undefined) {
-        manualHist[parseInt(c)] = cachedHist[c];
-        manualStat[parseInt(c)] = PS_MANUAL;
-      }
-    });
-    const replaySeenAll = alRow ? Object.assign(
-      decodeReplayBattlesSafe_(alRow[AL.REPLAY_BATTLES]),
-      decodeReplayBattlesSafe_(alRow[AL.REPLAY_SEEN_CYCLES])) : {};
-
-    const full = computePointsHistoryV4_(playerSnapsByTs, manualHist, manualStat, replaySeenAll);
+    const x = playerPointsInput_(alRow, playerSnapsByTs, alumniExits_(ss)[nick]);
+    if (x.cut) returnedIn = x.cut.cycle;
+    const full = computePlayerPoints_(x, getCycleNumber(new Date()));
 
     detHist   = Object.assign({}, full.history,   cachedHist);
     detStatus = Object.assign({}, full.statusMap, cachedStatus);
@@ -2907,12 +2909,13 @@ function updatePlayerDetail_(nick) {
   for (let i = start; i < cycles.length; i++) {
     const cn  = cycles[i];
     if (detHistMin !== null && cn < detHistMin && detHist[cn] === undefined) {
-      // Сюда попадают циклы, которых нет ни в кэше, ни в пересчёте: снимков
-      // за них не существует вовсе (игрок пришёл позже).
+      // Циклы, которых нет ни в кэше, ни в пересчёте: снимков за них нет либо
+      // они из прошлого членства — уход обнулил total, и к нынешним очкам они
+      // не относятся.
       const d = getCycleDates_(cn);
       detRows.push({
         values: ['#'+cn, fmtDate_(d.start)+' – '+fmtDate_(d.end), '—', '—', '—',
-                 '· вне окна', '—'],
+                 returnedIn !== null && cn < returnedIn ? '· до возвращения' : '· вне окна', '—'],
         bg: '#f5f5f5'
       });
       continue;
@@ -2932,12 +2935,13 @@ function updatePlayerDetail_(nick) {
     else if (cn === lastProfCycle - 2 && mC1 && mC2) missStr = `${mC1.a-mC2.a}|${mC1.r-mC2.r}|${mC1.s-mC2.s}`;
 
     // Приписка к иконке: офицеру важно видеть, что число не измерено, а
-    // оценено (blind-flat) или проставлено вручную.
+    // оценено (адрес предположительный) или проставлено вручную.
     let status = act>=300?'🔥': act>=180?'✅': act>=60?'⚠️': act>0?'🔴':'💀';
     // Значение не из кэша, а восстановлено из снимков: в движок оно не идёт
     // и в K.эфф не входит — офицер должен различать.
     if (recomputedFrom !== null && cn < recomputedFrom) status += ' 🗄';
-    if      (cycStatus === PS_MANUAL)    status += ' ✍️';
+    if      (cycStatus === PS_WAITING)   status  = '⏳ ждёт очков';  // не «мёртвый» ноль: бой был
+    else if (cycStatus === PS_MANUAL)    status += ' ✍️';
     else if (cycStatus === PS_PENDING)   status += ' ⏳';  // мнимое, ждём вливания
     else if (cycStatus === PS_ESTIMATED) status += ' ~';
     else if (cycStatus === PS_CONFLICT)  status += ' ⚠';
@@ -3705,6 +3709,7 @@ function runPointsRecalculation(silent) {
   if (!quiet) ui.alert(
     '✅ Пересчёт завершён',
     `Обновлено игроков: ${res.updatedCount}\n` +
+    (res.failed.length ? `⚠️ Не посчитаны, оставлены прежние значения: ${res.failed.join(', ')}\n` : '') +
     `Требуют проверки: ${res.openCount} (всего строк в листе: ${res.total})\n\n` +
     (res.openCount
       ? `Открой лист "${SHEETS.POINTS_REVIEW}" и заполни колонку "manual_input" для отмеченных строк,\nзатем нажми "🔧 Применить ручные коррекции".`
@@ -3712,7 +3717,8 @@ function runPointsRecalculation(silent) {
     ui.ButtonSet.OK
   );
   log_('runPointsRecalculation: updated=' + res.updatedCount +
-       ', review_items=' + res.total + ' (открытых ' + res.openCount + ')');
+       ', review_items=' + res.total + ' (открытых ' + res.openCount + ')' +
+       (res.failed.length ? ', не посчитаны: ' + res.failed.join(', ') : ''));
 }
 
 // Alumni: ник → последний уход { cycle, ts }. ts — last_ts, последний
@@ -3756,8 +3762,7 @@ function alumniExits_(ss) {
 // модели «короткий уход total не трогает» и склеило бы историю, если до
 // первого снимка после возвращения успело прийти вливание.
 //
-// Снимки не удаляются — режется только вход движка. Player Detail считает
-// по полному ряду и продолжает показывать циклы до ухода.
+// Снимки не удаляются — режется только вход расчёта (playerPointsInput_).
 function rejoinCut_(playerSnaps, exit) {
   const tsOf = function (r) { const d = parseSnapTs_(r[SC.TS]); return d ? d.getTime() : NaN; };
   const rows = playerSnaps.slice().sort(function (a, b) { return tsOf(a) - tsOf(b); });
@@ -3812,7 +3817,7 @@ function recalcAllPoints_(quiet, ui) {
   const pointsBlock = alogData.map(r => r.slice(PB_FIRST, PB_LAST + 1));
 
   const allReviewItems = [];
-  const shadow = [];
+  const failed = [], cycleNow = getCycleNumber(new Date());
   let updatedCount = 0;
 
   Object.keys(nickIdx).forEach(nick => {
@@ -3820,44 +3825,25 @@ function recalcAllPoints_(quiet, ui) {
     const alRow      = alogData[idx];
     const allPlayerSnaps = snapsByNick[nick] || [];
 
-    // Вернулся после ухода — считаем только новое членство: уход обнуляет
-    // total. Старые снимки остаются в листе: режется вход движка.
-    const cut = rejoinCut_(allPlayerSnaps, exits[nick]);
-    const playerSnaps = cut === null
-      ? allPlayerSnaps
-      : allPlayerSnaps.filter(r => { const d = parseSnapTs_(r[SC.TS]); return d && d.getTime() >= cut.ts; });
-    if (cut !== null) {
-      log_('recalcAllPoints_: ' + nick + ' вернулся в цикле ' + cut.cycle +
-           ' (видно по: ' + cut.why + '), считаем с возвращения: ' +
-           playerSnaps.length + ' снимков из ' + allPlayerSnaps.length);
-    }
-
-    if (playerSnaps.length < 2) return;
-
-    const existingHist     = decodePointsHistory_(sanitizePointsHistory_(alRow[AL.POINTS_HISTORY]));
-    // PR 5.7: read per-cycle statuses from dedicated column, not from _status keys
-    const existingStatMap  = decodeCycleStatus_(alRow[AL.POINTS_CYCLE_STATUS] || '');
-
-    // Preserve only manual entries from the status map — auto values get recomputed
-    const manualHistory    = {};
-    const manualStatusMap  = {};
-    Object.entries(existingStatMap).forEach(([c, s]) => {
-      if (s === PS_MANUAL && existingHist[c] !== undefined) {
-        manualHistory[parseInt(c)]   = existingHist[parseInt(c)];
-        manualStatusMap[parseInt(c)] = PS_MANUAL;
+    // Сбой на одном игроке не обрывает пересчёт: в его строке остаются прежние
+    // значения, а не нули.
+    let x, result;
+    try {
+      x = playerPointsInput_(alRow, allPlayerSnaps, exits[nick]);
+      if (x.cut !== null) {
+        log_('recalcAllPoints_: ' + nick + ' вернулся в цикле ' + x.cut.cycle +
+             ' (видно по: ' + x.cut.why + '), считаем с возвращения: ' +
+             x.snaps.length + ' снимков из ' + allPlayerSnaps.length);
       }
-    });
-
-    // Персистентный аккумулятор — основной источник Replay-подтверждений;
-    // REPLAY_BATTLES (скользящее окно 5 циклов) идёт как запасной вариант,
-    // пока аккумулятор не наполнился.
-    const replaySeen = Object.assign(
-      decodeReplayBattlesSafe_(alRow[AL.REPLAY_BATTLES]),
-      decodeReplayBattlesSafe_(alRow[AL.REPLAY_SEEN_CYCLES]));
-
-    const result = computePointsHistoryV4_(playerSnaps, manualHistory, manualStatusMap, replaySeen);
-    shadow.push({ nick: nick, snaps: playerSnaps, seen: replaySeen, lastSeen: alRow[AL.SEEN], manual: manualHistory, now: result,
-                  vacation: alRow[AL.ON_VACATION] === true || alRow[AL.ON_VACATION] === 'TRUE' });
+      if (x.snaps.length < 2) return;
+      result = computePlayerPoints_(x, cycleNow);
+    } catch (e) {
+      failed.push(nick);
+      allReviewItems.push({ nick: nick, cycle: cycleNow - 1, status: PS_CONFLICT, deltaTotal: 0, suggested: '', scope: 'window',
+        reason: 'Очки игрока не посчитаны (сбой), в таблице прежние значения. Подробности — в журнале выполнения.' });
+      log_('❌ recalcAllPoints_: ' + nick + ' не посчитан, оставлены прежние значения: ' + (e && e.stack || e));
+      return;
+    }
 
     const block = pointsBlock[idx];
     const put   = function (col, v) { block[col - PB_FIRST] = v; };
@@ -3941,10 +3927,8 @@ function recalcAllPoints_(quiet, ui) {
   // Write Points Review sheet
   buildPointsReviewSheet_(ss, allReviewItems);
   rebuildReport_(ss, snapsByNick);
-  // Последним: листы уже записаны, и сравнение им помешать не может.
-  wtPerfSpan_('pointsLedgerShadow', () => pointsLedgerShadow_(ss, shadow));
 
-  return { updatedCount: updatedCount, total: allReviewItems.length, openCount: openCount };
+  return { updatedCount: updatedCount, total: allReviewItems.length, openCount: openCount, failed: failed };
 }
 
 //  Текущий цикл — в отдельной обёртке, чтобы читатели карантина и Review
@@ -4071,7 +4055,7 @@ function buildPointsReviewSheet_(ss, reviewItems) {
     const rng = prSh.getRange(i + 2, 1, 1, PR_COLS);
     if (PR_IS_OPEN_(r[9])) {
       rng.setBackground(r[2] === PS_CONFLICT ? '#ffcdd2'
-                      : r[2] === PS_PENDING  ? '#fff9c4' : '#ffe0b2');
+                      : r[2] === PS_PENDING || r[2] === PS_WAITING ? '#fff9c4' : '#ffe0b2');
     } else {
       rng.setBackground('#fafafa').setFontColor('#999999').setFontStyle('italic');
     }
