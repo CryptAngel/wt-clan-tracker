@@ -8,6 +8,8 @@ let failed = 0;
 function check(cond, label) { console.log((cond ? '   ✅ ' : '   ❌ ') + label); if (!cond) failed++; }
 
 const p = load({ secrets: 'example' });
+// Модули не из этого репозитория могли бы сами отвечать на проверяемые поля.
+Object.keys(p.ctx).filter(k => /^wtModule_/.test(k) && !/_(squadron|discord)$/.test(k)).forEach(k => { p.ctx[k] = undefined; });
 check(!p.loadErrors.length, 'загрузка ' + p.loadErrors.join('; '));
 const R = JSON.parse(require('vm').runInContext('JSON.stringify(DISCORD_RANK)', p.ctx));
 
@@ -338,6 +340,107 @@ console.log('\n== адрес вебхука не выходит наружу п�
   p.ctx.UrlFetchApp = fetch0;
   const all = out.concat(p.gas.state.logs.slice(from)).join('\n');
   check(!all.includes(secret) && out.every(x => /Address unavailable/.test(x)), 'ни в ответе, ни в журнале: ' + out.join(' | '));
+}
+
+// ── Поля других модулей ──────────────────────────────────────────
+const withModule = (fields, fn, name) => {
+  const X = p.ctx, key = 'wtModule_' + (name || 'probe');
+  const reset = () => require('vm').runInContext('DISCORD_NICK_DECOR_ = null; WT_MODULE_ON_ = null;', X);
+  X[key] = () => Object.assign({ name: name || 'probe', title: 'P', version: '1' }, fields); reset();
+  try { return fn(); } finally { delete X[key]; reset(); }
+};
+
+console.log('\n== nickDecor');
+{
+  const N = ['Abc', 'Ab c', 'Ян', 'Grey', 'Grey Fox', 'Tank#1', 'Tank', 'Voltrix#5', 'Longnick12345678'], ix = p.call('discordRosterIndex_', N);
+  const see = name => { const e = p.call('discordEvidence_', name, ix); return e.why ? 'amb' : e.nick ? e.nick + ':' + e.rank : ''; };
+  const T = [['🦊 Abc', 'Abc:3'], ['🦊Abc', 'Abc:3'], ['Abc 🦊', 'Abc:3'], ['🦊⭐❄ Abc', 'Abc:3'], ['🦊 ⭐ ❄ Abc', 'Abc:3'], ['🦊\uFE0F Abc', 'Abc:3'],
+    ['\u200B🦊\u200B \u200DAbc', 'Abc:3'], ['🦊\u2060Abc\u200B⭐\uFE0F', 'Abc:3'], ['🦊 Abc (Вася)', 'Abc:3'], ['(Вася) 🦊Abc', 'Abc:3'], ['Вася (🦊 Abc)', 'Abc:3'], ['🦊 Ян', 'Ян:3'],
+    ['🦊 Grey Fox', 'Grey Fox:3'], ['🦊 Tank#1', 'Tank#1:3'], ['🦊 Voltrix', 'Voltrix#5:1'], ['🦊 Longnick123456789', 'Longnick12345678:2'],
+    ['🦊 Abc Петров', 'Abc:2'], ['🦊 Abc 🔥', 'Abc:2'], ['🔥 Abc', 'Abc:2'], ['Grey🦊野呂', 'Grey:2'], ['Ab🦊c', ''], ['🦊 Ab c ⭐', 'Ab c:3'], ['Grey 🦊 Fox', 'Grey:2'], ['Abc🦊(Вася)', 'Abc:3'], ['🦊 (Вася) ⭐ Abc', 'Abc:3'], ['🔥🦊 Abc', 'Abc:2'], ['🦊', ''], ['🦊 Abc2', '']];
+  const old = T.map(t => see(t[0]));
+  check(see('🦊 Abc') === 'Abc:2', 'поля нет — короткий ник со значком остаётся found');
+  [['массив', ['🦊', '⭐', '❄️']], ['строка', '🦊⭐❄']].forEach(([label, nickDecor]) => withModule({ nickDecor }, () => {
+    const wrong = T.filter(t => see(t[0]) !== t[1]).map(t => JSON.stringify(t[0]) + ' → ' + see(t[0]));
+    check(!wrong.length, label + ': ' + T.length + ' имён ' + wrong.join('; '));
+    const diff = CASES.filter(c => { const e = p.call('discordEvidence_', c[0], index); const k = e.why ? AMB : !e.nick ? NONE : { [R.rule]: RULE, [R.found]: FOUND, [R.hint]: HINT }[e.rank]; return k !== c[2] || e.nick !== c[1]; });
+    check(!diff.length, label + ': имена без этих значков читаются как прежде ' + diff.map(c => c[0]).join());
+  }));
+  withModule({ nickDecor: ['🦊', 'Ab1', '-', '1️⃣'] }, () => check(see('Abc') === 'Abc:3' && see('🦊 Tank#1') === 'Tank#1:3', 'буквы и цифры в поле ник не портят'));
+  check(T.map(t => see(t[0])).join() === old.join(), 'модуля снова нет — всё как было');
+
+  const rs = { nicks: ['Abc'], inRoster: { Abc: true }, uidByNick: { Abc: '9' }, nickByUid: { 9: 'Abc' } };
+  const scan = (rows, name) => p.call('discordReconcile_', rows.map(row), [member('40', name)], {}, rs, new Date('2026-12-26T12:00:00Z'));
+  const was = [{ discord_id: '40', name: 'Abc', link: 'auto', nick: 'Abc', wt_uid: '9', status: 'ok' }];
+  check(byId(scan(was, '🦊 Abc'), '40').status === 'mismatch', 'без поля значок портил связь короткого ника');
+  withModule({ nickDecor: '🦊' }, () => {
+    const a = scan(was, '🦊 Abc'), b = scan([], '🦊\uFE0F Abc');
+    check(byId(a, '40').status === 'ok' && byId(a, '40').note === '' && !a.events.length, 'с полем связь ok, событий нет');
+    check(a.rows[0][D.indexOf('name')] === '🦊 Abc' && b.rows[0][D.indexOf('name')] === '🦊\uFE0F Abc' && byId(b, '40').status === 'ok', 'в столбце name — настоящее имя; новый участник тоже ok');
+  });
+}
+
+console.log('\n== deliver');
+{
+  const vm = require('vm'), fetch0 = p.ctx.UrlFetchApp, hits = [];
+  vm.runInContext(`PropertiesService.getScriptProperties().setProperty('HOOK_T', 'https://discord.test/h'); PropertiesService.getScriptProperties().setProperty('DISCORD_KICK_WEBHOOK', 'https://discord.test/kick');`, p.ctx);
+  p.ctx.UrlFetchApp = { fetch(url, o) { hits.push(url); return { getResponseCode: () => 200, getContentText: () => '{"id":"55"}' }; } };
+  p.ctx.BLOB = { setName() { return this; } };
+  const run = c => { hits.length = 0; return JSON.parse(vm.runInContext('JSON.stringify(' + c + ')', p.ctx)); };
+  const NEW = [["discordHookSend_('HOOK_T', { content: 'x' })", 'HOOK_T', 'https://discord.test/h'], ["discordHookSend_('https://discord.test/d', { content: 'x' }, { files: [{ name: 'a.png', blob: BLOB }] })", 'https://discord.test/d', 'https://discord.test/d'],
+    ["discordHookSend_(null, { content: 'x' })", 'DISCORD_KICK_WEBHOOK', 'https://discord.test/kick'], ["discordWebhookSendPayload_({ content: 'x' }, 'HOOK_T')", 'HOOK_T', 'https://discord.test/h'], ["discordWebhookSendPayload_({ content: 'x' })", 'DISCORD_KICK_WEBHOOK', 'https://discord.test/kick']];
+  const EDIT = ["discordHookSend_('HOOK_T', { embeds: [] }, { msgId: '77', files: [{ name: 'a.png', blob: BLOB }] })", "discordWebhookEdit_('77', { embeds: [] }, 'HOOK_T')"];
+  const got = [];
+  let answer = () => ({ ok: true, id: 88 });
+  withModule({ deliver: req => { got.push(req); return answer(req); } }, () => {
+    NEW.forEach(([c, hook, url]) => {
+      got.length = 0; const r = run(c), q = got[0];
+      check(r.ok && r.id === '88' && !hits.length && got.length === 1 && q.hook === hook && q.url === url && q.method === 'post' && q.msgId === '' && Array.isArray(q.files) && JSON.stringify(q.body.allowed_mentions) === '{"parse":[]}',
+        'модуль отправил, обычного пути нет: ' + c);
+    });
+    got.length = 0; answer = () => ({ ok: true });
+    EDIT.forEach(c => { const r = run(c), q = got.pop(); check(r.ok && r.id === '77' && !hits.length && q.method === 'patch' && q.msgId === '77', 'правка: id прежний: ' + c); });
+    run(EDIT[0]); let q = got.pop();
+    check(q.files[0].name === 'a.png' && q.files[0].blob && q.body.attachments[0].filename === 'a.png' && q.body.content === '', 'файлы, attachments и пустая подпись — в запросе');
+
+    answer = req => { req.body.content = 'испорчено'; return null; };
+    NEW.map(x => x[0]).concat(EDIT).forEach(c => { got.length = 0; const r = run(c); check(r.ok && hits.length === 1 && got.length === 1, 'null — обычный путь один раз: ' + c); });
+    answer = () => ({ ok: false, retry: true, reason: 'неизвестно' });
+    NEW.forEach(([c]) => { const r = run(c); check(!r.ok && r.retry && r.reason === 'неизвестно' && !hits.length, 'отказ модуля — ответ вызвавшему, второй отправки нет'); });
+    answer = () => { throw new Error('сбой https://discord.com/api/webhooks/1/SECRETKEY'); };
+    const from = p.gas.state.logs.length;
+    NEW.forEach(([c]) => { const r = run(c); check(!r.ok && r.retry && !hits.length && !/SECRETKEY/.test(r.reason), 'исключение на новом сообщении — retry без отправки'); });
+    EDIT.forEach(c => { const r = run(c); check(r.ok && hits.length === 1, 'исключение на правке — обычный путь'); });
+    [{ ok: false, retry: true, reason: 'неизвестно' }, { ok: false, fatal: true, reason: 'отказ' }].forEach(no => {
+      answer = () => no; const at = p.gas.state.logs.length;
+      EDIT.forEach(c => { got.length = 0; const r = run(c); check(r.ok && r.id && hits.length === 1 && got.length === 1, 'любой отказ на правке — обычный путь один раз: ' + no.reason); });
+      check(p.gas.state.logs.slice(at).filter(l => l.includes(no.reason + '; правка идёт обычным путём')).length === 2, 'и запись в журнале');
+    });
+    const said = p.gas.state.logs.slice(from).join('\n');
+    check(/доставка \(probe\)/.test(said) && !/SECRETKEY/.test(said), 'сбой в журнале, без адреса вебхука');
+    got.length = 0; const none = run("discordHookSend_('NO_SUCH_HOOK', {})");
+    check(none.fatal && !got.length, 'вебхука нет — модуль не спрашивается');
+    // Лимит Discord: повторов три, модуль спрошен один раз.
+    answer = () => null; got.length = 0;
+    p.ctx.UrlFetchApp = { fetch(url) { hits.push(url); return { getResponseCode: () => 429, getContentText: () => '{"retry_after":0.1}' }; } };
+    const lim = run("discordHookSend_('HOOK_T', { content: 'x' })");
+    check(lim.retry && hits.length === 3 && got.length === 1, 'повторы обычного пути модуль заново не спрашивают');
+  });
+  p.ctx.UrlFetchApp = fetch0;
+}
+
+console.log('\n== discordApi');
+{
+  const vm = require('vm'), calls = [];
+  vm.runInContext('RELAY_T_.bad = {}; RELAY_T_.fault = {}; RELAY_T_.burned = {};', p.ctx);
+  const ask = () => JSON.parse(vm.runInContext(`(function () { RELAY_T_.calls = []; const r = discordRelay_('t', '/guilds/1/roles'); return JSON.stringify({ r: r, pool: RELAY_T_.calls.length }); })()`, p.ctx));
+  let answer = () => ({ code: 403, json: { code: 50001 }, text: '{}', fromTarget: true });
+  withModule({ discordApi: (m, path, body) => { calls.push([m, path, body]); return answer(); } }, () => {
+    let x = ask(); check(x.r.code === 403 && !x.pool && JSON.stringify(calls) === '[["GET","/guilds/1/roles",null]]', 'ответ Discord от модуля — пул не тратится, отказ Discord тоже ответ');
+    answer = () => null; x = ask(); check(x.r.code === 200 && x.pool === 1, 'null — прежний пул');
+    answer = () => ({ code: 502, text: 'нет', fromTarget: false }); x = ask(); check(x.r.code === 200 && x.pool === 1, 'ответ не от Discord — прежний пул');
+    answer = () => { throw new Error('поломка'); }; x = ask(); check(x.r.code === 200 && x.pool === 1 && p.gas.state.logs.some(l => /probe\.discordApi: .*поломка/.test(l)), 'исключение — журнал и прежний пул');
+  });
 }
 
 const bad = p.gas.state.logs.filter(l => /is not defined|ReferenceError|TypeError/.test(l));

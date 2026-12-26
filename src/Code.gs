@@ -431,6 +431,21 @@ function initDetailLayout_(sheet) {
 //                            или null — место есть, границы ещё не читались
 //   postSeasonSchedule, notifyAdmins(text) — отправка расписания и сообщения
 //                            админам (их даёт Discord)
+//   seasonFinal            — { read(ss, season) }: итог сезона полковых после
+//                            сброса рейтингов или null. { season, ratings: {ник:
+//                            рейтинг до сброса}, zeroMs, confirmedMs, order: [ник] }.
+//                            season — вид 2026S6; order — места, от первого;
+//                            confirmedMs и order — null, пока сброс не подтверждён
+//   kickProtected(ss)      — { uid: причина }: этих игроков в кик-листе нет
+//   deliver(req)           — своя доставка сообщения вебхука. req — { hook, url,
+//                            msgId, method: 'post' | 'patch', body, files: [{ name,
+//                            blob }] }. Ответ { ok, id, retry, fatal, reason }; null —
+//                            не отправлял, пусть уйдёт обычным путём
+//   discordApi(method, path, body) — свой путь к Bot API, path от /api. Ответ
+//                            { code, json, text, fromTarget: true }; null — обычный путь
+//   nickDecor              — строка или массив значков, которые убираются из имени
+//                            Discord до сопоставления с ником
+//   onDiscordHour(ss, now) — раз в час, после скана и кик-листа, под их замком
 //   onSnapshot(ss)         — после записи снимка клана
 //   onRename(ss, old, new) — переименование игрока. Зовётся и у выключенного
 //                            модуля: иначе его листы разойдутся с остальными.
@@ -457,6 +472,12 @@ function wtModulesPresent_() {
 // Модули, которые есть в проекте и не выключены в Config.
 function wtModules_() {
   return wtModulesPresent_().filter(function (m) { return wtModuleOn_(m.name); });
+}
+
+// Включённые модули с полем field. Поле проверяется раньше Config: если его не
+// даёт никто, лишних чтений листа нет.
+function wtModulesWith_(field) {
+  return wtModulesPresent_().filter(function (m) { return m[field] && wtModuleOn_(m.name); });
 }
 
 // Включён ли модуль name ('squadron', 'discord'): файл есть в проекте и
@@ -2001,6 +2022,19 @@ function clanStanding_(nowMs) {
   return s;
 }
 
+// Кого модули просят не показывать в кик-листе: { byUid, failed }. Сбой любого —
+// защиты нет ни у кого: половина списка выглядела бы как целый.
+function kickProtected_(ss) {
+  const byUid = Object.create(null);
+  try {
+    wtModulesWith_('kickProtected').forEach(function (m) { Object.assign(byUid, m.kickProtected(ss)); });
+  } catch (e) {
+    log_('kickProtected_: ' + e);
+    return { byUid: {}, failed: true };
+  }
+  return { byUid: byUid, failed: false };
+}
+
 // Рейтинг полка на снимок ts: со страницы, если снимок тот же, иначе по формуле.
 function clanRatingAt_(ts, formula) {
   try {
@@ -2515,7 +2549,7 @@ function rebuildReport_(ss, historyByNick) {
   // +9, а не +7: три пустые строки вместо одной. Данные кончаются на
   // rows.length + 5.
   const kickRow = rows.length + 9;
-  const kicks = players.filter(p =>
+  const candidates = players.filter(p =>
     !p.onVacation && (
       // Новичок без единого подтверждения игры — на цикл раньше остальных.
       p.newcomerNoShow ||
@@ -2523,6 +2557,14 @@ function rebuildReport_(ss, historyByNick) {
         ((p.c0 === 0 && p.c1 === 0) || p.keff < KICK_KEFF_THRESHOLD_))
     )
   );
+
+  const guard = kickProtected_(ss);
+  const kicks = candidates.filter(function (p) {
+    const al = alogMap[p.nick], uid = al ? String(al[AL.ID] || '') : '';
+    return !(uid && uid in guard.byUid);
+  });
+  const hidden = candidates.length - kicks.length;
+  const kickNote = guard.failed ? '⚠️ Защита не сработала, список без неё' : hidden ? 'Скрыты: ' + hidden + ', защищены' : '';
 
   // Полковые состав списка не меняют: цена — сведения офицеру, решает он.
   // Сбой расчёта цены не повод остаться без кик-листа, но и половина цен без
@@ -2538,7 +2580,7 @@ function rebuildReport_(ss, historyByNick) {
   // в admin-chat не должно расходиться с Report.
   if (wtModuleOn_('discord')) {
     try {
-      discordStoreKickList_({
+      discordStoreKickList_(Object.assign({
         cycle: currentCycle, snapTs: latestTs, threshold: KICK_KEFF_THRESHOLD_, guide: kickGuide.map(function (l) { return l.text; }),
         players: kicks.map(function (p) {
           const al = alogMap[p.nick];
@@ -2553,7 +2595,7 @@ function rebuildReport_(ss, historyByNick) {
             dark: !!p.kickDark, sqb: p.kickSqb || '', sqbPlays: p.rating > 0,
           };
         }),
-      });
+      }, kickNote ? { note: kickNote } : {}));
     } catch (e) { log_('discordStoreKickList_: ' + e); }
   }
 
@@ -2571,20 +2613,22 @@ function rebuildReport_(ss, historyByNick) {
     .setBackground(kicks.length > 0 ? '#c62828' : '#388e3c')
     .setFontColor('#ffffff').setFontWeight('bold');
 
+  const kickTop = kickRow + 1;   // строка шапки, игроки — под ней
+  const legend = kickGuide.concat(kickNote ? [{ group: '', text: kickNote }] : []);
+  if (legend.length) {
+    // Легенда под списком, через пустую строку: каждая строка окрашена как её группа.
+    // Она не объединяется: длинный текст и так виден поверх пустых соседних
+    // ячеек, а лишнее объединение пришлось бы снимать.
+    const guideTop = kicks.length ? kickTop + kicks.length + 2 : kickTop;
+    legend.forEach(function (l, i) {
+      const look = KICK_LOOK[l.group] || { bg: '#ffffff', fg: '#000000' };
+      repSh.getRange(guideTop + i, 1, 1, HDR.length).setNumberFormat('@').setBackground(look.bg).setFontColor(look.fg);
+    });
+    repSh.getRange(guideTop, 1, legend.length, 1).setHorizontalAlignment('left')
+      .setWrapStrategy(SpreadsheetApp.WrapStrategy.OVERFLOW).setValues(legend.map(function (l) { return [l.text]; }));
+  }
+
   if (kicks.length > 0) {
-    const kickTop = kickRow + 1;   // строка шапки, игроки — под ней
-    if (kickGuide.length) {
-      // Легенда под списком, через пустую строку: каждая строка окрашена как её группа.
-      // Она не объединяется: длинный текст и так виден поверх пустых соседних
-      // ячеек, а лишнее объединение пришлось бы снимать.
-      const guideTop = kickTop + kicks.length + 2;
-      kickGuide.forEach(function (l, i) {
-        const look = KICK_LOOK[l.group] || { bg: '#ffffff', fg: '#000000' };
-        repSh.getRange(guideTop + i, 1, 1, HDR.length).setNumberFormat('@').setBackground(look.bg).setFontColor(look.fg);
-      });
-      repSh.getRange(guideTop, 1, kickGuide.length, 1).setHorizontalAlignment('left')
-        .setWrapStrategy(SpreadsheetApp.WrapStrategy.OVERFLOW).setValues(kickGuide.map(function (l) { return [l.text]; }));
-    }
     const KICK_HDR = ['#','Роль','D','Ник','Вступил','Цикл.','Total','Ср/ц','пр-3','пр-2','пр-1','K.эфф','Бои','Полковые','Онлайн',
                       kickGuide.length ? 'Цена · ⚔️ последние полковые' : 'Тренд'];
     repSh.getRange(kickTop, 1, 1, KICK_HDR.length)

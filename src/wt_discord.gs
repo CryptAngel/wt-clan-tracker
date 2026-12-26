@@ -1,6 +1,6 @@
 // Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
 // Настройки доступа и публикаций — docs/discord.md.
-const DISCORD_VERSION = '4.2.15';
+const DISCORD_VERSION = '4.2.16';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -358,15 +358,22 @@ function runDiscordHourlyMeasured_() {
   // снял бы этот (так снимок уже терял замок на миграции).
   const lock = LockService.getScriptLock();
   if (!wtPerfSpan_('scriptLock', () => lock.tryLock(5000))) { wtPerfFields_({ outcome: 'lockBusy' }); log_('discord: замок занят, час пропущен'); return; }
+  const failed = function (e) { wtPerfFields_({ outcome: 'error' }); log_('runDiscordHourly: ' + e); };
   try {
     const ss  = SpreadsheetApp.getActiveSpreadsheet();
     const now = new Date();
-    discordEnsureConfig_(ss);
-    if (discordScanDue_(ss, now)) wtPerfSpan_('discordScan', () => discordScanCore_(ss, now));
-    if (discordKickDue_(ss, now)) wtPerfSpan_('discordKickList', () => discordPostKickList_(ss, now, false));
+    // Сбой скана или кик-листа не отменяет час другим модулям.
+    try {
+      discordEnsureConfig_(ss);
+      if (discordScanDue_(ss, now)) wtPerfSpan_('discordScan', () => discordScanCore_(ss, now));
+      if (discordKickDue_(ss, now)) wtPerfSpan_('discordKickList', () => discordPostKickList_(ss, now, false));
+    } catch (e) { failed(e); }
+    wtModulesWith_('onDiscordHour').forEach(function (m) {
+      try { wtPerfSpan_('discordHourModules', () => m.onDiscordHour(ss, now)); }
+      catch (e) { log_(m.name + '.onDiscordHour: ' + e); }
+    });
   } catch (e) {
-    wtPerfFields_({ outcome: 'error' });
-    log_('runDiscordHourly: ' + e);
+    failed(e);
   } finally {
     wtPerfSpan_('releaseLock', () => lock.releaseLock());
   }
@@ -435,7 +442,17 @@ function discordInstallTrigger_() {
 // и начинаем с него, а не довёзший откладываем для Discord на
 // RELAY_SKIP_H — в самый конец очереди, запасным. Прямая улика жжёт
 // именно этот ключ: первым теперь бывает не активный ключ пула.
+//
+// Модуль со своим путём к Bot API (поле discordApi) спрашивается первым; отказ
+// или сбой — пул: это чтение, повторить его безопасно.
 function discordRelay_(token, path) {
+  const modules = wtModulesWith_('discordApi');
+  for (let i = 0; i < modules.length; i++) {
+    try {
+      const r = modules[i].discordApi('GET', path, null);
+      if (r && r.fromTarget) return r;
+    } catch (e) { log_(modules[i].name + '.discordApi: ' + discordErrorText_(e)); }
+  }
   const started = Date.now();
   let last = { code: 0, json: null, text: 'нет живых ключей прокси', fromTarget: false };
   const st = discordRelayState_();
@@ -1011,7 +1028,7 @@ function discordEvidence_(name, index) {
 // имя про «Grey Fox». Ник предельной длины справа границы не требует: он
 // мог быть обрезан при создании — в ростере «…1995052», в Discord «…19950521».
 function discordFindNicks_(name, index) {
-  const hay = discordKey2_(name), found = [];
+  const hay = discordKey2_(discordPlainName_(name)), found = [];
   Object.keys(index.byKey).forEach(function (k) {
     for (let at = hay.indexOf(k); at >= 0; at = hay.indexOf(k, at + 1)) {
       if (discordNickChar_(hay.charAt(at - 1))) continue;
@@ -1206,6 +1223,7 @@ function discordKickLines_(ss, cache, now) {
 
   if (!players.length) {
     lines.push('✅ Кандидатов нет.');
+    if (cache.note) lines.push(cache.note);
     return lines;
   }
   // Полей guide, dark, sqb нет в кэше, собранном до 4.2.27: строки уходят без них.
@@ -1225,7 +1243,8 @@ function discordKickLines_(ss, cache, now) {
       (p.pending ? ' · _есть мнимые значения_' : ''));
   });
   if (cache.truncated) lines.push('…и ещё ' + cache.truncated + ' — полный список в Report.');
-  if (cache.guide && cache.guide.length) lines.push('', ...cache.guide);
+  const legend = (cache.guide || []).concat(cache.note || []);
+  if (legend.length) lines.push('', ...legend);
 
   const newcomers = players.filter(function (p) { return p.newcomer; }).length;
   lines.push('');
@@ -1284,56 +1303,90 @@ function discordWebhookPost_(content) {
 // (вебхук) или к прокси: в журнал и в окна они попадать не должны.
 function discordErrorText_(e) { return String(e).replace(/(\/webhooks\/)\d+\/[^\s\/?"')]+/g, '$1…').replace(/(api_key=)[^\s&"')]+/g, '$1…'); }
 
-// Тело целиком — для карточек (embeds). allowed_mentions добавляется
-// всегда: parse [] — упоминания кликабельны, но никого не пингуют.
+// Единственный выход сообщений вебхука наружу. Сначала их может забрать модуль
+// (поле deliver) — один раз, до повторов: повторяет он сам. Иначе запрос идёт
+// напрямую. q — { hook, url, msgId, body, files, tries, stop1015 }. Возвращает
+// { own: ответ модуля } или { code, text } последней попытки.
+function discordWebhookCall_(q) {
+  const body = q.body, files = q.files || [];
+  body.allowed_mentions = { parse: [] };   // упоминания кликабельны, но никого не пингуют
+  const target = q.msgId ? q.url + '/messages/' + q.msgId : q.url + '?wait=true';
+  const req = { method: q.msgId ? 'patch' : 'post', muteHttpExceptions: true };
+  if (files.length) {
+    body.attachments = files.map(function (f, i) { return { id: i, filename: f.name }; });
+    if (q.msgId && body.content == null) body.content = '';   // правка: прежняя подпись иначе остаётся
+    req.payload = { payload_json: JSON.stringify(body) };
+    files.forEach(function (f, i) { req.payload['files[' + i + ']'] = f.blob.setName(f.name); });
+  } else {
+    req.contentType = 'application/json';
+    req.payload = JSON.stringify(body);
+  }
+  const own = discordDeliver_({ hook: q.hook, url: q.url, msgId: q.msgId ? String(q.msgId) : '', method: req.method, body: body, files: files });
+  if (own) return { own: own };
+
+  let code = 0, text = '';
+  for (let attempt = 0; attempt < q.tries; attempt++) {
+    try {
+      const resp = UrlFetchApp.fetch(target, req);
+      code = resp.getResponseCode(); text = resp.getContentText();
+    } catch (e) { code = 0; text = discordErrorText_(e); }
+    if (code !== 429 && code !== 0) break;
+    if (q.stop1015 && code === 429 && /1015/.test(text)) break;
+    if (q.tries === 1) break;
+    const j = discordTryJson_(text);
+    Utilities.sleep(Math.min(j && j.retry_after ? Math.ceil(j.retry_after * 1000) + 250 : 1500 * (attempt + 1), 8000));
+  }
+  return { code: code, text: text };
+}
+
+// Ответ первого модуля, взявшего сообщение, или null — отправлять самим.
+function discordDeliver_(req) {
+  const modules = wtModulesWith_('deliver');
+  for (let i = 0; i < modules.length; i++) {
+    let r;
+    try { r = modules[i].deliver(req); }
+    catch (e) { r = { ok: false, retry: true, reason: discordErrorText_(e) }; }
+    if (!r) continue;
+    if (r.ok) return Object.assign({}, r, { id: r.id ? String(r.id) : req.msgId });
+    // Новое сообщение модуль мог успеть отправить, второй путь дал бы дубль.
+    // Повтор правки дубля не даёт, поэтому она идёт обычным путём.
+    const again = req.method === 'patch';
+    log_('discord: доставка (' + modules[i].name + ') — ' + r.reason + (again ? '; правка идёт обычным путём' : ''));
+    return again ? null : Object.assign({}, r);
+  }
+  return null;
+}
+
+function discordHttpOk_(code) { return code >= 200 && code < 300; }
+
+// Тело целиком — для карточек (embeds).
 function discordWebhookSendPayload_(body, hookKey) {
   const key = hookKey || 'DISCORD_KICK_WEBHOOK';
   const url = PropertiesService.getScriptProperties().getProperty(key);
   if (!url) return { ok: false, reason: 'нет ' + key };
-  body.allowed_mentions = { parse: [] };
-  const opts = {
-    method: 'post', contentType: 'application/json', muteHttpExceptions: true,
-    payload: JSON.stringify(body),
-  };
-  let code = 0, text = '';
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const resp = UrlFetchApp.fetch(url + '?wait=true', opts);
-      code = resp.getResponseCode();
-      text = resp.getContentText();
-    } catch (e) { code = 0; text = discordErrorText_(e); }
-    if (code >= 200 && code < 300) {
-      // ?wait=true заставляет Discord вернуть само сообщение — его id
-      // нужен, чтобы потом переписать отчёт на месте.
-      const m = discordTryJson_(text);
-      return { ok: true, id: (m && m.id) ? String(m.id) : '' };
-    }
-    if (code !== 429 && code !== 0) break;
-    const j = discordTryJson_(text);
-    const waitMs = j && j.retry_after ? Math.ceil(j.retry_after * 1000) + 250 : 1500 * (attempt + 1);
-    Utilities.sleep(Math.min(waitMs, 8000));
+  const r = discordWebhookCall_({ hook: key, url: url, body: body, tries: 3 });
+  if (r.own) return r.own;
+  if (discordHttpOk_(r.code)) {
+    // ?wait=true заставляет Discord вернуть само сообщение — его id
+    // нужен, чтобы потом переписать отчёт на месте.
+    const m = discordTryJson_(r.text);
+    return { ok: true, id: (m && m.id) ? String(m.id) : '' };
   }
-  log_('discord: вебхук HTTP ' + code + ' ' + String(text).slice(0, 150));
-  return { ok: false, reason: 'вебхук HTTP ' + code + ' ' + String(text).slice(0, 100) };
+  log_('discord: вебхук HTTP ' + r.code + ' ' + String(r.text).slice(0, 150));
+  return { ok: false, reason: 'вебхук HTTP ' + r.code + ' ' + String(r.text).slice(0, 100) };
 }
 
 // Переписывает сообщение вебхука по его id.
 function discordWebhookEdit_(messageId, body, hookKey) {
-  const url = PropertiesService.getScriptProperties().getProperty(hookKey || 'DISCORD_KICK_WEBHOOK');
+  const key = hookKey || 'DISCORD_KICK_WEBHOOK';
+  const url = PropertiesService.getScriptProperties().getProperty(key);
   if (!url || !messageId) return { ok: false, reason: 'нет вебхука или id сообщения' };
-  body.allowed_mentions = { parse: [] };
-  try {
-    const resp = UrlFetchApp.fetch(url + '/messages/' + messageId, {
-      method: 'patch', contentType: 'application/json', muteHttpExceptions: true,
-      payload: JSON.stringify(body),
-    });
-    const code = resp.getResponseCode();
-    if (code >= 200 && code < 300) return { ok: true, id: messageId };
-    log_('discord: правка сообщения HTTP ' + code + ' ' + resp.getContentText().slice(0, 150));
-    return { ok: false, reason: 'правка HTTP ' + code };
-  } catch (e) {
-    return { ok: false, reason: discordErrorText_(e) };
-  }
+  const r = discordWebhookCall_({ hook: key, url: url, msgId: messageId, body: body, tries: 1 });
+  if (r.own) return r.own;
+  if (discordHttpOk_(r.code)) return { ok: true, id: messageId };
+  if (r.code === 0) return { ok: false, reason: r.text };
+  log_('discord: правка сообщения HTTP ' + r.code + ' ' + r.text.slice(0, 150));
+  return { ok: false, reason: 'правка HTTP ' + r.code };
 }
 
 // Общая отправка вебхуком для модулей: hook — имя свойства с адресом или сам
@@ -1348,37 +1401,17 @@ function discordHookSend_(hook, body, opts) {
   const url = /^https:\/\//.test(String(hook || '')) ? String(hook)
     : PropertiesService.getScriptProperties().getProperty(hook || 'DISCORD_KICK_WEBHOOK');
   if (!url) return { ok: false, fatal: true, reason: 'нет ' + (hook || 'DISCORD_KICK_WEBHOOK') };
-  body.allowed_mentions = { parse: [] };
-  const target = opts.msgId ? url + '/messages/' + opts.msgId : url + '?wait=true';
-  const req = { method: opts.msgId ? 'patch' : 'post', muteHttpExceptions: true };
   const files = opts.files && opts.files.length ? opts.files
     : opts.file ? [{ name: opts.file.name, blob: Utilities.newBlob(opts.file.text, opts.file.type || 'text/plain', opts.file.name) }] : [];
-  if (files.length) {
-    body.attachments = files.map(function (f, i) { return { id: i, filename: f.name }; });
-    if (opts.msgId && body.content == null) body.content = '';   // правка: прежняя подпись иначе остаётся
-    req.payload = { payload_json: JSON.stringify(body) };
-    files.forEach(function (f, i) { req.payload['files[' + i + ']'] = f.blob.setName(f.name); });
-  } else {
-    req.contentType = 'application/json';
-    req.payload = JSON.stringify(body);
+  const r = discordWebhookCall_({ hook: hook || 'DISCORD_KICK_WEBHOOK', url: url, msgId: opts.msgId, body: body, files: files, tries: 3, stop1015: true });
+  if (r.own) return r.own;
+  if (discordHttpOk_(r.code)) {
+    const m = discordTryJson_(r.text);
+    return { ok: true, id: (m && m.id) ? String(m.id) : (opts.msgId || '') };
   }
-  let code = 0, text = '';
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const resp = UrlFetchApp.fetch(target, req);
-      code = resp.getResponseCode(); text = resp.getContentText();
-    } catch (e) { code = 0; text = discordErrorText_(e); }
-    if (code >= 200 && code < 300) {
-      const m = discordTryJson_(text);
-      return { ok: true, id: (m && m.id) ? String(m.id) : (opts.msgId || '') };
-    }
-    if (code === 429 && /1015/.test(text)) return { ok: false, retry: true, reason: 'вебхук 429 / 1015 (Cloudflare)' };
-    if (code !== 429 && code !== 0) break;
-    const j = discordTryJson_(text);
-    Utilities.sleep(Math.min(j && j.retry_after ? Math.ceil(j.retry_after * 1000) + 250 : 1500 * (attempt + 1), 8000));
-  }
-  log_('discord: вебхук HTTP ' + code + ' ' + String(text).slice(0, 150));
-  return { ok: false, retry: code === 429 || code === 0, reason: 'вебхук HTTP ' + code + ' ' + String(text).slice(0, 100) };
+  if (r.code === 429 && /1015/.test(r.text)) return { ok: false, retry: true, reason: 'вебхук 429 / 1015 (Cloudflare)' };
+  log_('discord: вебхук HTTP ' + r.code + ' ' + String(r.text).slice(0, 150));
+  return { ok: false, retry: r.code === 429 || r.code === 0, reason: 'вебхук HTTP ' + r.code + ' ' + String(r.text).slice(0, 100) };
 }
 
 // ── Статус ───────────────────────────────────────────────────────
@@ -1781,6 +1814,26 @@ function discordKey2_(s) {
   return discordKey1_(s).normalize('NFKC').toLowerCase().replace(/ё/g, 'е');
 }
 
+var DISCORD_NICK_DECOR_ = null;   // кэш на выполнение: { re } — re null, если значков нет
+
+// Имя без значков, которые ставят модули (поле nickDecor): с ними короткий ник
+// перестал бы читаться по правилу (DISCORD.DECOR_MIN). Только по краям имени и у
+// скобок: внутри значок разделяет слова, и без него «Ab🦊c» совпало бы с чужим
+// ником «Ab c». Невидимые символы рядом со значком (U+FE0F, нулевой ширины) уходят
+// с ним. Знаки, возможные в нике, значками не считаются.
+function discordPlainName_(name) {
+  if (!DISCORD_NICK_DECOR_) {
+    const skip = '\\s\\u{FE00}-\\u{FE0F}\\u{200B}-\\u{200F}\\u{2060}-\\u{2064}\\u{FEFF}';
+    const invisible = new RegExp('[' + skip + ']', 'u');
+    const marks = Array.from(wtModulesWith_('nickDecor').map(function (m) { return [].concat(m.nickDecor).join(''); }).join(''))
+      .filter(function (ch) { return !discordNickChar_(ch) && !invisible.test(ch); })
+      .map(function (ch) { return '\\u{' + ch.codePointAt(0).toString(16) + '}'; }).join('');
+    const run = '[' + skip + ']*[' + marks + '][' + marks + skip + ']*', bracket = '[()\\[\\]{}]';
+    DISCORD_NICK_DECOR_ = { re: marks ? new RegExp('(^|' + bracket + ')' + run + '|' + run + '(?=$|' + bracket + ')', 'gu') : null };
+  }
+  return DISCORD_NICK_DECOR_.re ? name.replace(DISCORD_NICK_DECOR_.re, '$1 ') : name;
+}
+
 // Формы имени по правилу сервера: ник целиком, части в скобках допустимы.
 // Скобки — (), [], {} — ставят с обеих сторон, и ник бывает как снаружи
 // («Nick_1 (Имя)»), так и внутри («Имя(Nick_1)»), поэтому берём всё.
@@ -1789,6 +1842,7 @@ function discordKey2_(s) {
 // по правилу, но не короче DISCORD.DECOR_MIN. Совпадение формы с ником —
 // улика rule; лишние формы безвредны, они сверяются только с ростером.
 function discordCandidates_(name) {
+  name = discordPlainName_(name);
   const out = {};
   const add = s => {
     const k = discordKey1_(s);

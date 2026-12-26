@@ -3,7 +3,7 @@
 // 25.12.2026 без ников. Код выхода 0 — всё прошло. KICK_SRC — папка с мутациями.
 'use strict';
 const fs = require('fs'), path = require('path'), vm = require('vm');
-const { load, projectFiles } = require('./harness');
+const { load } = require('./harness');
 const { styled } = require('./styled');
 
 let failed = 0;
@@ -16,21 +16,23 @@ const RATINGS = [1526, 1521, 1520, 1508, 1507, 1506, 1505, 1500, 1500, 1492, 147
 const KICKS = [['K1', 360, 15, 0, 0], ['K2', 360, 0, 0, 1432], ['K3', 0, 0, 0, 1319], ['K4', 0, 0, 0, 1448], ['K5', 81, 0, 0, 498], ['K6', 66, 0, 0, 1478],
   ['K7', 105, 0, 0, 0], ['K8', 0, 0, 7, 32], ['K9', 0, 0, 0, 1320], ['K10', 0, 0, 0, 384], ['K11', 0, 0, 0, 311]];
 const CUTS = { 1: 47051, 2: 46743, 3: 46000, 5: 44500, 10: 40400, 20: 39100, 50: 33511, 100: 29003 };
-const PRIVATE = projectFiles().filter(f => /^wt_sqbreplay|^wt_vendor/.test(f));
 
 function world(o) {
   o = Object.assign({ at: '2026-12-25T22:05:00.000Z', page: 30135, cfg: {}, standing: { place: 84, below: 300, at: Date.parse('2026-12-25T22:05:00Z'), cut: CUTS } }, o);
   const mut = process.env.KICK_SRC ? fs.readdirSync(process.env.KICK_SRC) : [];
-  const p = load({ secrets: 'example', exclude: PRIVATE.concat(o.exclude || [], mut) });
+  const p = load({ secrets: 'example', exclude: (o.exclude || []).concat(mut) });
   mut.forEach(f => new vm.Script(fs.readFileSync(path.join(process.env.KICK_SRC, f), 'utf8'), { filename: f }).runInContext(p.ctx));
   if (p.loadErrors.length) throw new Error(p.loadErrors.join('; '));
   const X = p.ctx, run = code => vm.runInContext(code, X);
+  // Модули не из этого репозитория могли бы сами отвечать на проверяемые поля.
+  Object.keys(X).filter(k => /^wtModule_/.test(k) && !/_(squadron|discord)$/.test(k)).forEach(k => { X[k] = undefined; });
   p.call('setup');
   run('var ss = SpreadsheetApp.getActiveSpreadsheet();');
   X.setConfig_(X.ss, 'kick_keff_threshold', 0.24);
   Object.entries(o.cfg).forEach(([k, v]) => X.setConfig_(X.ss, k, v));
   run('WT_MODULE_ON_ = null');   // setup уже запомнил модули включёнными
   if (o.standing !== undefined) X.wtModule_fake = () => ({ name: 'fake', title: 'F', version: '1', clanStanding: { read: () => { if (o.standing === 'сбой') throw new Error('сбой'); return o.standing; } } });
+  (o.guards || []).forEach((g, i) => { X['wtModule_guard' + i] = () => ({ name: 'guard' + i, title: 'G', version: '1', kickProtected: g }); });
   const cyc = X.getCycleNumber(new Date(o.at)), rest = RATINGS.slice();
   const kicks = (o.kicks || KICKS).slice();
   kicks.forEach(k => { const i = rest.indexOf(k[4]); if (i >= 0) rest.splice(i, 1); });
@@ -252,6 +254,54 @@ console.log('\n== Discord');
   check(Buffer.byteLength(raw) <= 9000 && c.truncated > 0 && c.truncated + c.players.length === 90 && c.guide.length === 2, 'длинный список обрезан по байтам: ' + Buffer.byteLength(raw) + ', осталось ' + c.players.length);
   const off = world({ cfg: { module_discord: false } });
   check(off.block().guide.length === 4 && !off.p.gas.state.props.has('DISCORD_KICK_CACHE'), 'Discord выключен — Report с ценами работает');
+}
+
+console.log('\n== защита от кика: поле kickProtected');
+{
+  const names = b => Object.keys(b.rows).sort().join();
+  const lines = w => { w.X.C = w.cache(); return JSON.parse(w.run(`JSON.stringify(discordKickLines_(ss, C, new Date('2026-12-25T22:30:00Z')))`)); };
+  const plain = world({ hist: HIST }), all = names(plain.block());
+  const uid = n => 'u-' + n;   // uid — из Activity Log, как в кэше для Discord
+  const setUids = w => w.run(`(function () { const al = ss.getSheetByName(SHEETS.ACTIVITY_LOG), d = al.getRange(2, 1, al.getLastRow() - 1, AL_COLS).getValues();
+    d.forEach(function (r) { r[AL.ID] = 'u-' + r[AL.NICK]; }); al.getRange(2, 1, d.length, AL_COLS).setValues(d); })()`);
+  const with_ = (guards, o) => { const w = world(Object.assign({ hist: HIST, guards }, o)); setUids(w); w.rebuild(); return w; };
+
+  let w = with_([() => ({ [uid('K2')]: 'причина', [uid('K7')]: 'причина', [uid('P1')]: 'не кандидат', [uid('нет')]: 'чужой' })]), b = w.block();
+  check(names(b) === all.split(',').filter(n => n !== 'K2' && n !== 'K7').join(), 'двое скрыты, остальные на месте: ' + names(b));
+  check(b.guide[b.guide.length - 1] === 'Скрыты: 2, защищены' && /\(9\)/.test(b.title), 'строка под списком, счёт — только кандидаты: ' + b.guide[b.guide.length - 1]);
+  check(b.guide.includes('Без потерь: 1. Рейтинга полковых у них нет, полк ничего не теряет.') && /Дорого: 2\./.test(whole(b)) && b.head === 'Цена · ⚔️ последние полковые', 'цены и легенда посчитаны без скрытых');
+  let l = lines(w), last = Math.max(...l.map((x, i) => /^\d+\. /.test(x) ? i : -1));
+  check(l.indexOf('Скрыты: 2, защищены') > last && !l.some(x => /`K[27]`/.test(x)) && w.cache().note === 'Скрыты: 2, защищены', 'та же строка в сообщении Discord, скрытых в нём нет');
+
+  w = with_([() => ({ [uid('K2')]: 'а' }), () => ({ [uid('K2')]: 'б', [uid('K4')]: 'б' }), () => null]);
+  check(whole(w.block()).endsWith('Скрыты: 2, защищены') && !/K[24],|K[24]$/.test(names(w.block())), 'несколько модулей — объединение');
+
+  const everyone = () => Object.fromEntries(KICKS.map(k => [uid(k[0]), 'причина']));
+  w = with_([everyone]); b = w.block();
+  const under = () => w.rep.getRange(b.kickRow + 1, 1).getValue();
+  check(/\(0\)/.test(b.title) && !Object.keys(b.rows).length && under() === 'Скрыты: 11, защищены', 'список пуст — строка всё равно есть: ' + under());
+  l = lines(w);
+  check(l[l.length - 2] === '✅ Кандидатов нет.' && l[l.length - 1] === 'Скрыты: 11, защищены', 'и в сообщении: ' + l.slice(-2).join(' | '));
+  const tail = () => w.rep.getRange(b.kickRow, 1, 60, 16).getValues().filter(r => r.some(x => x !== '')).length;
+  check(tail() === 2, 'строк прежнего, длинного списка под заголовком не осталось: ' + tail());
+  w.X.wtModule_guard0 = () => ({ name: 'guard0', title: 'G', version: '1' }); w.rebuild(); b = w.block();
+  check(Object.keys(b.rows).length === 11 && !/Скрыты/.test(JSON.stringify(w.rep.getRange(1, 1, 400, 16).getValues())) && !('note' in w.cache()), 'защиту убрали — список полный, старая строка стёрта');
+
+  w = with_([() => ({ [uid('K2')]: 'причина' }), () => { throw new Error('поломка'); }]); b = w.block(); l = lines(w);
+  const warn = '⚠️ Защита не сработала, список без неё';
+  check(names(b) === all && b.guide[b.guide.length - 1] === warn && !/Скрыты/.test(whole(b)) && l.includes(warn) && w.said(/kickProtected_: .*поломка/), 'сбой одного — список прежний, предупреждение в Report, сообщении и журнале');
+
+  w = with_([() => { throw new Error('звать нельзя'); }], { cfg: { module_guard0: false } });
+  check(names(w.block()) === all && w.block().guide.length === 4 && !w.said(/kickProtected_/), 'модуль выключен — поле не читается');
+  w = with_([() => ({})]);
+  check(names(w.block()) === all && w.block().guide.length === 4 && !('note' in w.cache()), 'защищать некого — строки нет');
+
+  const many = Array.from({ length: 90 }, (_, i) => ['Длинный_ник_№' + i, 0, 0, 0, 900]);
+  w = with_([() => ({ [uid('Длинный_ник_№5')]: 'причина' })], { kicks: many, n: 5 });
+  const raw = w.p.gas.state.props.get('DISCORD_KICK_CACHE'), c = JSON.parse(raw);
+  check(Buffer.byteLength(raw) <= 8500 && c.truncated + c.players.length === 89 && lines(w).includes('Скрыты: 1, защищены'), 'обрезка кэша строку не теряет: ' + Buffer.byteLength(raw) + ' байт');
+  w = with_([everyone], { cfg: { module_discord: false } });
+  check(w.rep.getRange(w.block().kickRow + 1, 1).getValue() === 'Скрыты: 11, защищены' && !w.p.gas.state.props.has('DISCORD_KICK_CACHE'), 'Discord выключен — защита в Report работает');
 }
 
 console.log('\n' + (failed ? 'ПРОВАЛОВ: ' + failed : 'ВСЕ ПРОВЕРКИ ПРОШЛИ'));

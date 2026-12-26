@@ -49,6 +49,9 @@ function seed(p) {
   })()`);
 }
 
+// Модули не из этого репозитория могли бы сами отвечать на проверяемые поля.
+const ownOnly = X => Object.keys(X).filter(k => /^wtModule_/.test(k) && !/_(squadron|discord)$/.test(k)).forEach(k => { X[k] = undefined; });
+
 function menuOf(p) {
   const m = p.gas.state.uiCalls.filter(c => c[0] === 'menu').pop();
   const flat = [];
@@ -77,6 +80,7 @@ for (const sc of SCENARIOS) {
   check(g.ok, 'Golden ' + (g.error || g.pass + '/' + (g.pass + g.fail)));
 
   const p = load({ secrets: 'example', exclude: sc.exclude });
+  ownOnly(p.ctx);
   check(!p.loadErrors.length, 'загрузка: ' + p.loadErrors.join('; '));
   const run = code => vm.runInContext(code, p.ctx);
   const errors = [];
@@ -195,6 +199,38 @@ for (const sc of SCENARIOS) {
   errors.forEach(e => check(false, e));
   if (!errors.length) console.log('   ✅ без ошибок; меню: ' + menu.filter(x => x[0] === '[').join(' ') + '; модульные триггеры: ' +
     trig.filter(t => /Squadron|Discord/.test(t)).join(', '));
+}
+// Поля, которые ядро и Discord спрашивают у модулей: только у включённых; если
+// поля нет ни у кого, Config ради этого не читается.
+console.log('\n== поля других модулей');
+{
+  const p = load({ secrets: 'example' }), X = p.ctx, run = code => vm.runInContext(code, X), calls = [], state = {};
+  ownOnly(X);
+  p.call('setup'); run('var ss = SpreadsheetApp.getActiveSpreadsheet(); WT_MODULE_ON_ = null;');
+  const reads = run(`(function () { const keep = configRead_; let n = 0; configRead_ = function (s) { n++; return keep(s); };
+    ['kickProtected', 'deliver', 'discordApi', 'nickDecor', 'onDiscordHour'].forEach(function (f) { if (wtModulesWith_(f).length) n += 100; });
+    kickProtected_(ss); configRead_ = keep; return n; })()`);
+  check(reads === 0, 'поля нет ни у кого — чтений Config: ' + reads);
+
+  run(`discordScanDue_ = function () { return true; }; discordKickDue_ = function () { return true; };`);
+  X.discordScanCore_ = () => { calls.push('скан'); return { ok: true }; };
+  X.discordPostKickList_ = () => { calls.push('кик-лист'); return { ok: true }; };
+  run(`LockService = { getScriptLock: function () { return { tryLock: function () { SETLOCK(true); return true; }, releaseLock: function () { SETLOCK(false); }, hasLock: function () { return true; } }; } };`);
+  X.SETLOCK = v => { state.lock = v; };
+  X.wtModule_a = () => ({ name: 'a', title: 'A', version: '1', order: 1, onDiscordHour: () => { calls.push('a'); throw new Error('поломка'); } });
+  X.wtModule_b = () => ({ name: 'b', title: 'B', version: '1', order: 2, onDiscordHour: (ss, now) => { calls.push('b' + (state.lock && ss === X.ss && now.getTime() > 0 ? ' под замком' : ' ?')); } });
+  p.call('runDiscordHourly');
+  check(calls.join() === 'скан,кик-лист,a,b под замком', 'onDiscordHour после скана и кик-листа, сбой одного другому не мешает: ' + calls.join());
+  check(state.lock === false && p.gas.state.logs.some(l => /a\.onDiscordHour: .*поломка/.test(l)), 'замок снят, сбой в журнале');
+  ['discordScanCore_', 'discordPostKickList_'].forEach(fn => {
+    const keep = X[fn]; X[fn] = () => { throw new Error('упал ' + fn); }; calls.length = 0;
+    p.call('runDiscordHourly'); X[fn] = keep;
+    check(calls.slice(-2).join() === 'a,b под замком' && state.lock === false && p.gas.state.logs.some(l => l.includes('runDiscordHourly: Error: упал ' + fn)), fn + ' бросил — поле вызвано, замок снят: ' + calls.join());
+  });
+  run(`setConfig_(ss, 'module_b', false); WT_MODULE_ON_ = null;`); calls.length = 0;
+  p.call('runDiscordHourly');
+  check(calls.join() === 'скан,кик-лист,a', 'выключенный модуль не зовётся: ' + calls.join());
+  if (!failed) console.log('   ✅ поля спрашиваются только у включённых');
 }
 console.log('\n' + (failed ? 'ПРОВАЛОВ: ' + failed : 'ВСЕ СЦЕНАРИИ ПРОШЛИ'));
 process.exit(failed ? 1 : 0);
