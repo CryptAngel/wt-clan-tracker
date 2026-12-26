@@ -1,6 +1,6 @@
 // Полковые бои: сбор, рейтинги, витрина и отчёты.
 // Устройство — docs/knowledge.md §13; модуль работает без разбора реплеев.
-const SQUADRON_VERSION = '4.13.6';
+const SQUADRON_VERSION = '4.13.7';
 
 // Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
 // по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
@@ -1333,7 +1333,7 @@ function sqbRoster_(ss) {
   const al = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const alr = al ? al.getLastRow() : 0;
   if (alr > 1) {
-    al.getRange(2, 1, alr - 1, AL_COLS).getValues().forEach(function (r) {
+    al.getRange(2, 1, alr - 1, AL.ID + 1).getValues().forEach(function (r) {
       if (!r[AL.NICK] || !out.nicks[r[AL.NICK]] || !r[AL.ID]) return;
       out.ids[String(r[AL.ID])] = true;
       out.uidByNick[r[AL.NICK]] = String(r[AL.ID]);
@@ -1780,6 +1780,10 @@ function sqbRebuildAnalytics_(ss) {
     o.delta.forEach(function (c) { deltaRanges.push(sh.getRange(row, c + 1)); });
     o.br.forEach(function (c) { if (typeof values[i][c] === 'number') sh.getRange(row, c + 1).setNumberFormat('0.0'); });
   });
+  const alts = wtAlts_(ss);
+  nicks.forEach(function (n, i) {
+    if (alts.of[n]) sh.getRange(playerSection + 2 + i, 1).setBackground(ALT_LOOK.bg).setFontColor(ALT_LOOK.fg);
+  });
   // Линии сетки Sheets не красятся; границы цвета фона поверх них делают
   // карточки одной плашкой. clear() в начале пересборки их снимает.
   const cardRows = [];
@@ -2147,6 +2151,7 @@ function sqbDayData_(ss, dayKey) {
   d.strength = (ours.length || d.enemyRatings.length)
     ? sqbStrength_(ours) + ' · ' + sqbStrength_(d.enemyRatings) : '';
   d.moves = sal ? sal.moves : null;
+  d.alts = wtAlts_(ss);
   return d;
 }
 
@@ -2177,6 +2182,7 @@ function sqbVsLine_(vs, unknown, limit) {
 // символов, длинные списки обрезаются с пометкой, сколько не вошло.
 function sqbDailyEmbed_(d, footer) {
   const f = [];
+  const who = function (n) { return sqbMd_(n) + altTag_(d.alts, n); };
   const inl = function (name, value) { f.push({ name: name, value: String(value), inline: true }); };
   if (d.br) inl('БР', d.br);
   inl('Боёв', d.n);
@@ -2203,7 +2209,7 @@ function sqbDailyEmbed_(d, footer) {
   const byN = {};
   Object.keys(d.who).forEach(function (n) { (byN[d.who[n]] || (byN[d.who[n]] = [])).push(n); });
   const whoLines = Object.keys(byN).map(Number).sort(function (a, b) { return b - a; }).map(function (c) {
-    return '**' + c + '** — ' + byN[c].sort().map(sqbMd_).join(', ');
+    return '**' + c + '** — ' + byN[c].sort().map(who).join(', ');
   });
   f.push({ name: '👥 Играли', value: sqbFieldText_(whoLines, '\n') });
   if (d.gone && d.gone.length) {
@@ -2214,7 +2220,7 @@ function sqbDailyEmbed_(d, footer) {
     const m = d.moves, ks = Object.keys(m);
     const up = ks.filter(function (n) { return m[n] > 0; }).sort(function (a, b) { return m[b] - m[a]; }).slice(0, 3);
     const dn = ks.filter(function (n) { return m[n] < 0; }).sort(function (a, b) { return m[a] - m[b]; }).slice(0, 3);
-    const fmt = function (n) { return sqbMd_(n) + ' ' + sqbSigned_(m[n]); };
+    const fmt = function (n) { return who(n) + ' ' + sqbSigned_(m[n]); };
     const lines = [];
     if (up.length) lines.push('▲ ' + up.map(fmt).join(' · '));
     if (dn.length) lines.push('▼ ' + dn.map(fmt).join(' · '));
@@ -2348,8 +2354,9 @@ function sqbSeasonLines_(ss, season) {
     .sort(function (a, b) { return finalR[b] - finalR[a] || (byPlayer[b] || 0) - (byPlayer[a] || 0) || (a < b ? -1 : 1); })
     .slice(0, 8);
   if (!top.length) lines.push('— рейтинга нет ни у кого');
+  const alts = wtAlts_(ss);
   top.forEach(function (n, i) {
-    lines.push((i + 1) + '. ' + sqbWho_(ss, n) + ' — ' + finalR[n] + ' · боёв ' + (byPlayer[n] || 0));
+    lines.push((i + 1) + '. ' + sqbWho_(ss, n) + altTag_(alts, n) + ' — ' + finalR[n] + ' · боёв ' + (byPlayer[n] || 0));
   });
   if (Object.keys(vs).length) lines.push('Чаще всего: ' + sqbVsLine_(vs, 0, 3));
   if (best) lines.push('Лучший вечер: ' + (days[best.k] || best.k) + ', сальдо ' + sqbSigned_(best.s));

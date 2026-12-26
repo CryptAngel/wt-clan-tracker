@@ -86,9 +86,19 @@ const AL_SCHEMA = [
                          //     нему, старое не нужно. Этим колонка отличается от
                          //     REPLAY_SEEN_CYCLES, который копится вечно — он
                          //     доказывает «был онлайн» для адреса вливания (knowledge.md §5).
+  'ALT_OF',              // 27  чей твинк: '' | ALT_COMMON | UID хозяина (текстом)
+  'NOTE',                // 28  заметка офицера, ни на что не влияет
 ];
 const AL = AL_SCHEMA.reduce(function (m, n, i) { m[n] = i; return m; }, {});
 const AL_COLS = AL_SCHEMA.length;
+
+// Колонки, которые заполняет офицер, по возрастанию: скан их не перезаписывает
+// (writeALogRow_), склейка строк переносит (keepOfficerMarks_).
+const AL_OFFICER = [AL.ON_VACATION, AL.ALT_OF, AL.NOTE];
+
+// Общий твинк полка: хозяин — тот, кто сейчас командир.
+const ALT_COMMON = '%Commander%';
+const ALT_LOOK   = { bg: '#e0f2f1', fg: '#00695c' };
 
 // Непрерывный блок «очковых» колонок (14..23) — при необходимости его можно
 // читать отдельным getRange, не трогая профильные поля.
@@ -168,7 +178,8 @@ function setup() {
                'last_proc_cycle','last_proc_total','points_status','points_cycle_status',
                'start_cycle','initial_total','cycles_lifetime','on_vacation',
                'replay_seen (накопительно)','battles_modes (АБ/РБ/СБ)',
-               'battles_types (танк/авиа/флот/верт)'];
+               'battles_types (танк/авиа/флот/верт)',
+               'alt_of (UID хозяина)','note'];
     alogSh.appendRow(h);
     alogSh.getRange(1,1,1,h.length).setFontWeight('bold')
       .setBackground('#1a1a2e').setFontColor('#ffffff');
@@ -182,7 +193,7 @@ function setup() {
     alogSh.setColumnWidth(20,200);
     // Force plain-text format on compact string columns to prevent
     // Sheets from interpreting "11:360" or "9:17|8:3" as times/dates.
-    [12,13,15,20,25,26,27].forEach(c => alogSh.getRange(2, c, 1000, 1).setNumberFormat('@'));
+    [12,13,15,20,25,26,27,28,29].forEach(c => alogSh.getRange(2, c, 1000, 1).setNumberFormat('@'));
   } else {
     migrateActivityLogSchema_(ss); // self-heal old sheets on setup()
   }
@@ -1291,10 +1302,13 @@ function migrateActivityLogSchema_(ss) {
   if (!sh || sh.getLastRow() === 0) return;
 
   const lr = sh.getLastRow();
+  // Лист шириной в прежнюю схему: getRange за его краем бросает исключение.
+  const width = sh.getMaxColumns();
+  if (width < AL_COLS) sh.insertColumnsAfter(width, AL_COLS - width);
   // Обычный путь не должен делать отдельный запрос за каждым заголовком.
   // При вставке id сдвигаем и прочитанный массив: старые схемы мигрируют
   // теми же шагами, а следующий вызов снова проверит фактический лист.
-  const headers = sh.getRange(1, 1, 1, Math.min(AL_COLS, sh.getMaxColumns())).getValues()[0];
+  const headers = sh.getRange(1, 1, 1, AL_COLS).getValues()[0];
 
   // Each column's name is checked at its OWN fixed position (AL layout), not
   // as "is the LAST column named X?": once a later column is appended, X is
@@ -1395,6 +1409,13 @@ function migrateActivityLogSchema_(ss) {
       log_('migrateActivityLogSchema_: v3.0.21 added on_vacation');
     }
   }
+
+  [[AL.ALT_OF, 'alt_of (UID хозяина)'], [AL.NOTE, 'note']].forEach(col => {
+    if (headers[col[0]] === col[1]) return;
+    sh.getRange(1, col[0] + 1).setValue(col[1]);
+    sh.getRange(2, col[0] + 1, Math.max(1, sh.getMaxRows() - 1), 1).setNumberFormat('@');
+    log_('migrateActivityLogSchema_: added ' + col[1]);
+  });
 }
 
 // Signal 1 for last_seen: runs after every Snapshots write.
@@ -2136,6 +2157,8 @@ function rebuildReport_(ss, historyByNick) {
   const alogSh = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const repSh  = ss.getSheetByName(SHEETS.REPORT);
   reportModuleColumns_(repSh);
+  migrateActivityLogSchema_(ss);
+  const alts = wtAlts_(ss);
 
   // Полковые: читаются один раз на всю пересборку. Лист боёв невелик
   // (сотни строк за сезон), рейтинги — отдельным чтением снимков.
@@ -2437,7 +2460,7 @@ function rebuildReport_(ss, historyByNick) {
       i+1,
       roleIcon_(p.role) + ' ' + p.role,
       p.discord || '',
-      p.onVacation ? ('🏖️ ' + p.nick) : p.nick,
+      (p.onVacation ? '🏖️ ' : '') + p.nick + altTag_(alts, p.nick),
       p.join,
       p.cycles + ' (' + p.cyclesLifetime + ')',
       p.total,
@@ -2534,6 +2557,7 @@ function rebuildReport_(ss, historyByNick) {
       if (p.c0===0 && p.c1===0 && p.cycles>=2) {
         repSh.getRange(row, 1, 1, HDR.length).setBackground('#fff5f5');
       }
+      if (alts.of[p.nick]) repSh.getRange(row, 4).setBackground(ALT_LOOK.bg).setFontColor(ALT_LOOK.fg);
     });
   }
 
@@ -2593,7 +2617,7 @@ function rebuildReport_(ss, historyByNick) {
           const rb = al ? decodeReplayBattlesSafe_(al[AL.REPLAY_BATTLES]) : {};
           const pc = p.pendingCols || {};
           return {
-            nick: p.nick, uid: al ? String(al[AL.ID] || '') : '',
+            nick: p.nick, uid: al ? String(al[AL.ID] || '') : '', alt: altName_(alts, p.nick) || undefined,
             keff: p.keff, c0: p.c0, c1: p.c1, c2: p.c2,
             newcomer: !!p.newcomerNoShow, onZeros: p.c0 === 0 && p.c1 === 0,
             pending: !!(pc.c0 || pc.c1 || pc.c2),
@@ -2661,7 +2685,7 @@ function rebuildReport_(ss, historyByNick) {
           roleIcon_(p.role) + ' ' + p.role,
           p.discord || '',   // эмодзи как запасной вид; связанным поверх
                              // кладётся картинка сразу после цикла
-          p.nick,
+          p.nick + (alts.of[p.nick] ? ' (alt: ' + altName_(alts, p.nick) + ')' : ''),
           p.join,
           p.cycles + ' (' + p.cyclesLifetime + ')',
           p.total,
@@ -2733,8 +2757,16 @@ function playerDetailOnEdit_(e) {
   if (col === 8) {
     const nick = e.range.getSheet().getRange('B2').getValue();
     if (!nick) return;
-    setPlayerVacationFlag_(nick, e.value === 'TRUE' || e.value === true);
+    setOfficerMark_(nick, AL.ON_VACATION, e.value === 'TRUE' || e.value === true);
     updatePlayerDetail_(nick);
+  }
+  if (col === 9 || col === 10) {
+    const ss = e.source, nick = String(e.range.getSheet().getRange('B2').getValue());
+    if (!nick) return;
+    const text = String(e.range.getDisplayValue()).trim();
+    if (col === 9) updateDetailAlt_(ss, nick, setPlayerAlt_(ss, nick, text));
+    // С «=» в начале Sheets при записи принял бы заметку за формулу.
+    else setOfficerMark_(nick, AL.NOTE, text.replace(/^=+/, ''));
   }
 }
 
@@ -2783,31 +2815,120 @@ function onEditInstallable(e) {
   }
 }
 
-//  Writes the vacation flag for one nick into Activity Log (AL.ON_VACATION).
-function setPlayerVacationFlag_(nick, onVacation) {
+// Пишет одну офицерскую отметку (AL_OFFICER) игрока в Activity Log.
+function setOfficerMark_(nick, col, value) {
   const ss   = SpreadsheetApp.getActiveSpreadsheet();
+  migrateActivityLogSchema_(ss);
   const alSh = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const lr   = alSh.getLastRow();
   if (lr <= 1) return;
   const data = alSh.getRange(2, 1, lr-1, AL_COLS).getValues();
-  const idx  = data.findIndex(r => r[AL.NICK] === nick);
+  const idx  = data.findIndex(r => String(r[AL.NICK]) === String(nick));
   if (idx === -1) return;
-  alSh.getRange(idx + 2, AL.ON_VACATION + 1).setValue(onVacation);
-  log_('setPlayerVacationFlag_: ' + nick + ' → ' + onVacation);
+  const cell = alSh.getRange(idx + 2, col + 1);
+  if (typeof value === 'string') cell.setNumberFormat('@');
+  cell.setValue(value);
+  log_('setOfficerMark_: ' + nick + ', ' + AL_SCHEMA[col] + ' → ' + value);
+}
+
+// Твинки полка по отметкам в Activity Log. Нет колонок или сбой — твинков нет.
+// of: {ник твинка: {common, owner, gone}}, alts: {ник хозяина: [ники]},
+// uid: {ник: UID или ''} по последнему снимку, commander: ник командира или ''.
+function wtAlts_(ss) {
+  const blank = () => ({ of: Object.create(null), alts: Object.create(null), uid: Object.create(null), commander: '' });
+  const out = blank();
+  try {
+    getLatestRows_(ss).forEach(r => {
+      out.uid[r[SC.NICK]] = '';
+      if (normalizeRole_(String(r[SC.ROLE] || '')) === 'Commander') out.commander = String(r[SC.NICK]);
+    });
+    const sh = ss.getSheetByName(SHEETS.ACTIVITY_LOG), lr = sh.getLastRow();
+    if (lr <= 1 || sh.getMaxColumns() <= AL.ALT_OF) return out;
+    // У склеенной строки «[OLD→…]» тот же UID, что у действующей.
+    const rows = sh.getRange(2, 1, lr - 1, AL.ALT_OF + 1).getValues().filter(r => String(r[AL.NICK]).indexOf('[OLD→') !== 0);
+    const nickByUid = Object.create(null);
+    rows.forEach(r => {
+      const nick = String(r[AL.NICK]), uid = String(r[AL.ID] || '');
+      if (!uid) return;
+      if (nick in out.uid) out.uid[nick] = uid;
+      if (nick in out.uid || !nickByUid[uid]) nickByUid[uid] = nick;
+    });
+    rows.forEach(r => {
+      const nick = String(r[AL.NICK]), mark = String(r[AL.ALT_OF] || '');
+      if (!mark || !(nick in out.uid)) return;
+      const common = mark === ALT_COMMON, owner = common ? '' : nickByUid[mark] || 'UID ' + mark;
+      out.of[nick] = { common: common, owner: owner, gone: !common && !(owner in out.uid) };
+      if (owner in out.uid) (out.alts[owner] = out.alts[owner] || []).push(nick);
+    });
+    return out;
+  } catch (e) {
+    log_('wtAlts_: ' + e);
+    return blank();
+  }
+}
+
+// Чей твинк: ник хозяина, «общий» или '' — не твинк.
+function altName_(alts, nick) {
+  const a = alts && alts.of[nick];
+  return a ? (a.common ? 'общий' : a.owner) : '';
+}
+
+function altTag_(alts, nick) { return altName_(alts, nick) ? ' (alt)' : ''; }
+
+// Записывает выбор из I2. Возвращает причину отказа или ''.
+function setPlayerAlt_(ss, nick, pick) {
+  const alts = wtAlts_(ss);
+  let mark = '';
+  if (pick && pick !== '—') {
+    if (alts.alts[nick]) return '⛔ у игрока есть свои твинки: ' + alts.alts[nick].join(', ');
+    if (!alts.uid[nick]) return '⛔ у игрока ещё нет UID';
+    if (pick === nick)   return '⛔ нельзя выбрать самого игрока';
+    if (pick !== ALT_COMMON) {
+      if (!(pick in alts.uid)) return '⛔ нет в полку: ' + pick;
+      if (alts.of[pick])       return '⛔ ' + pick + ' сам твинк';
+      if (!alts.uid[pick])     return '⛔ у ' + pick + ' ещё нет UID';
+    }
+    mark = pick === ALT_COMMON ? pick : alts.uid[pick];
+  }
+  setOfficerMark_(nick, AL.ALT_OF, mark);
+  return '';
+}
+
+// Поле «Чей твинк» карточки по данным листа; refusal — причина отказа вместо подписи.
+function updateDetailAlt_(ss, nick, refusal) {
+  const sh = ss.getSheetByName(SHEETS.DETAIL), alts = wtAlts_(ss), a = alts.of[nick], own = alts.alts[nick];
+  sh.getRange('I2').setNumberFormat('@').setValue(a ? (a.common ? ALT_COMMON : a.owner) : '—')
+    .setBackground(a ? ALT_LOOK.bg : '#ffffff');
+  sh.getRange('I3').setNumberFormat('@').setValue(refusal ||
+    (!a ? (own ? 'твинки: ' + own.join(', ') : '')
+      : a.common ? 'общий' + (alts.commander ? ', сейчас: ' + alts.commander : '')
+      : a.gone ? '⚠️ alt: ' + a.owner + ', его нет в полку' : 'alt: ' + a.owner))
+    .setFontSize(9).setFontColor(refusal ? '#c0392b' : ALT_LOOK.fg);
+}
+
+function detailWiden_(sh) {
+  const width = sh.getMaxColumns();
+  if (width < 10) sh.insertColumnsAfter(width, 10 - width);
 }
 
 function updateDetailDropdown_(ss, nicks) {
   if (!nicks || !nicks.length) return;
   const sh   = ss.getSheetByName(SHEETS.DETAIL);
+  detailWiden_(sh);
   const rule = SpreadsheetApp.newDataValidation()
     .requireValueInList(nicks, true).setAllowInvalid(false).build();
   sh.getRange('B2').setDataValidation(rule);
+  // Недопустимое разрешено: ника ушедшего хозяина в списке нет, а запрет не дал бы
+  // его показать. Выбор проверяет setPlayerAlt_.
+  sh.getRange('I2').setDataValidation(SpreadsheetApp.newDataValidation()
+    .requireValueInList(['—', ALT_COMMON].concat(nicks), true).setAllowInvalid(true).build());
 }
 
 function updatePlayerDetail_(nick) {
   const ss      = SpreadsheetApp.getActiveSpreadsheet();
   const alogSh  = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const detSh   = ss.getSheetByName(SHEETS.DETAIL);
+  migrateActivityLogSchema_(ss);
 
   const playerSnapsByTs = snapshotHistoryRows_(ss, { nick });
   if (!playerSnapsByTs.length && ss.getSheetByName(SHEETS.SNAPSHOTS).getLastRow() <= 1) return;
@@ -2842,6 +2963,15 @@ function updatePlayerDetail_(nick) {
 
   detSh.getRange('H1').setValue('🏖️ Отпуск')
     .setFontSize(9).setFontColor('#888888').setHorizontalAlignment('center');
+  detailWiden_(detSh);
+  // Один раз: ширину, которую офицер поставил сам, карточка не сбрасывает.
+  if (detSh.getRange('I1').getValue() === '') {
+    detSh.getRange('I1:J1').setValues([['👥 Чей твинк', '📝 Заметка']])
+      .setFontSize(9).setFontColor('#888888').setHorizontalAlignment('center');
+    detSh.setColumnWidth(9, 170); detSh.setColumnWidth(10, 260);
+  }
+  updateDetailAlt_(ss, nick, '');
+  detSh.getRange('J2').setNumberFormat('@').setValue(alRow ? alRow[AL.NOTE] : '');
 
   // Merged info cells (was: unmerged single narrow cells that overflowed
   // into neighbors and broke on export) — each group now spans enough
@@ -3360,6 +3490,7 @@ function mergeActivityLogTypeB_(ss, oldNick, newNick) {
   updatedRow[AL.POINTS_LIFETIME]  = mergedLifetime;
   updatedRow[AL.LAST_PROC_CYCLE]  = mergedProcCycle;
   updatedRow[AL.LAST_PROC_TOTAL]  = parseInt(newRow[AL.LAST_PROC_TOTAL]) || 0;   // total нового членства
+  keepOfficerMarks_(updatedRow, oldRow);
   updateRange.setValues([updatedRow]);
 
   // Mark old row superseded
@@ -3369,6 +3500,11 @@ function mergeActivityLogTypeB_(ss, oldNick, newNick) {
   log_('mergeActivityLogTypeB_: merged ' + oldNick + '→' + newNick +
        ' | lifetime old=' + oldLifetime + ' new=' + newLifetime + ' merged=' + mergedLifetime +
        ' | history cycles=' + Object.keys(merged).length);
+}
+
+// Отметки офицера из старой строки — туда, где в новой пусто.
+function keepOfficerMarks_(row, oldRow) {
+  AL_OFFICER.forEach(c => { if (!row[c]) row[c] = oldRow[c]; });
 }
 
 // Type B: merge the two Activity Log rows and REMOVE the matching Alumni
@@ -3384,6 +3520,7 @@ function mergeActivityLogTypeB_(ss, oldNick, newNick) {
 // Removing the Alumni row outright (they're not alumni anymore — they
 // returned) eliminates the stale left_cycle and the purge trigger with it.
 function renameNickEverywhereTypeB_(ss, oldNick, newNick) {
+  migrateActivityLogSchema_(ss);
   snapshotArchiveRename_(ss, oldNick, newNick);
   mergeActivityLogTypeB_(ss, oldNick, newNick);
   // Snapshots: rename, same as Type A — this IS this player's own history.
@@ -3463,13 +3600,16 @@ function tsToStr_(val) {
 }
 
 //  Get nicks from the most recent snapshot.
-function getLatestNicks_(ss) {
+function getLatestNicks_(ss) { return getLatestRows_(ss).map(r => r[SC.NICK]); }
+
+// Строки последнего снимка.
+function getLatestRows_(ss) {
   const sh = ss.getSheetByName(SHEETS.SNAPSHOTS);
   const lr = sh.getLastRow();
   if (lr <= 1) return [];
   const data = sh.getRange(2, 1, lr-1, 7).getValues();
   const latestTs = data.reduce((mx,r) => tsToStr_(r[SC.TS]) > tsToStr_(mx) ? r[SC.TS] : mx, '');
-  return data.filter(r => tsToStr_(r[SC.TS]) === tsToStr_(latestTs)).map(r => r[SC.NICK]);
+  return data.filter(r => tsToStr_(r[SC.TS]) === tsToStr_(latestTs));
 }
 
 function validateMembers_(members) {
@@ -3889,6 +4029,7 @@ function recalcAllPoints_(quiet, ui) {
   if (!allSnaps.length) { return fail_(quiet, ui, '❌ Нет данных в Snapshots.'); }
   const alogLR   = alogSh.getLastRow();
   if (alogLR <= 1) { return fail_(quiet, ui, '❌ Activity Log пуст.'); }
+  migrateActivityLogSchema_(ss);
 
   const alogData = alogSh.getRange(2, 1, alogLR-1, AL_COLS).getValues();
   // Читается один раз на весь пересчёт: лист маленький, а нужен каждому
@@ -4253,6 +4394,7 @@ function applyManualPointsCorrections() {
   );
   if (confirm !== ui.Button.YES) return;
 
+  migrateActivityLogSchema_(ss);
   const alogSh = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const alogLR = alogSh.getLastRow();
   const alogData = alogSh.getRange(2, 1, alogLR-1, AL_COLS).getValues();

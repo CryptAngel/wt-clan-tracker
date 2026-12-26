@@ -1124,7 +1124,7 @@ function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs,
   }));
 
   Object.keys(toUpdate).forEach(idx => {
-    wtPerfSpan_('activityWrite', () => sheet.getRange(parseInt(idx) + 2, 1, 1, AL_COLS).setValues([toUpdate[idx]]));
+    wtPerfSpan_('activityWrite', () => writeALogRow_(sheet, parseInt(idx) + 2, toUpdate[idx]));
     wtPerfCount_('playersWritten');
   });
 
@@ -1137,6 +1137,13 @@ function fetchAndUpdateActivityLog_(ss, nicks, now, isCycleShift, maxDurationMs,
   log_('ActivityLog: updated=' + Object.keys(toUpdate).length + ', new=' + toAppend.length +
        ', успешных ' + okCount + ' из ' + attempted.length);
   return attempted.length;
+}
+
+// Пишет только колонки до отметок офицера: между чтением листа и записью проходят
+// минуты, и отметка, поставленная за это время, затёрлась бы старым значением.
+// Правее ON_VACATION скан ничего своего не пишет.
+function writeALogRow_(sheet, rowNo, row) {
+  sheet.getRange(rowNo, 1, 1, AL.ON_VACATION).setValues([row.slice(0, AL.ON_VACATION)]);
 }
 
 // Собирает строку Activity Log для профиль-скана.
@@ -1192,7 +1199,6 @@ function buildALogRow_(nick, profile, tsStr, existing, isCycleShift) {
   // Нормализуем на транзите: если ячейка успела превратиться в Date/время,
   // запись обратно как есть законсервировала бы порчу, а decode вернул бы {}.
   set('REPLAY_BATTLES',      normalizeReplayBattles_(existing[AL.REPLAY_BATTLES]));
-  set('REPLAY_SEEN_CYCLES',  normalizeReplayBattles_(existing[AL.REPLAY_SEEN_CYCLES]));
   // Числовые поля и ON_VACATION копия переносит как есть: ноль и false
   // законны. Прежний перенос через '||' превращал ноль в пустоту и затирал
   // якорь у 110 игроков на каждом скане — не возвращать.

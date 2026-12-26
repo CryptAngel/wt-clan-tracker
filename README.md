@@ -34,7 +34,7 @@ quiet, and who is a kick candidate.
   much squadron rating the squadron would lose by kicking them now; painless kicks
   come first and costly ones are greyed out at the bottom; the officer decides. View toggles: squadron players only, senior ranks (everyone but Privates), by last online, reset.
 - **👤 Player Detail** — per-player history, vacation flag (excludes from the
-  kick list).
+  kick list), alt mark (whose account it is) and an officer note.
 - **📋 Points Review** — cycles the engine could not measure, for an officer to
   confirm or correct; manual corrections survive recalculation.
 - **Battles and last seen** — from the Replay API (needs a session cookie) and

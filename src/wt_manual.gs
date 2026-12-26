@@ -1277,6 +1277,7 @@ function repairTypeBActivityLog() {
     parseInt(oldRow.row[AL.LAST_PROC_TOTAL]) || 0,
     parseInt(newRow.row[AL.LAST_PROC_TOTAL]) || 0
   );
+  keepOfficerMarks_(updatedRow, oldRow.row);
   alSh.getRange(newRow.i + 2, 1, 1, AL_COLS).setValues([updatedRow]);
   // Mark old row superseded
   alSh.getRange(oldRow.i + 2, AL.STATUS + 1).setValue('superseded');
@@ -1674,6 +1675,7 @@ function mfxApply(nick, cycle, points) {
 }
 
 function mfxRow_(ss, nick) {
+  migrateActivityLogSchema_(ss);
   const sh = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   const data = sh.getRange(2, 1, sh.getLastRow() - 1, AL_COLS).getValues();
   for (let i = 0; i < data.length; i++) {

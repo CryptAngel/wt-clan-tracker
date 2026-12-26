@@ -252,16 +252,11 @@ function migrateActivityLogToV4() {
   const sh = ss.getSheetByName(SHEETS.ACTIVITY_LOG);
   if (!sh) { Logger.log('❌ лист Activity Log не найден'); return; }
 
-  const need = AL_COLS;
-  if (sh.getMaxColumns() < need) {
-    sh.insertColumnsAfter(sh.getMaxColumns(), need - sh.getMaxColumns());
-    Logger.log('добавлено колонок: ' + (need - sh.getMaxColumns()));
-  }
-
   const HEADERS = {};
   HEADERS[AL.REPLAY_SEEN_CYCLES] = 'replay_seen (накопительно)';
   HEADERS[AL.BATTLES_MODES]      = 'battles_modes (АБ/РБ/СБ)';
   HEADERS[AL.BATTLES_TYPES]      = 'battles_types (танк/авиа/флот/верт)';
+  migrateActivityLogSchema_(ss);
   Object.keys(HEADERS).forEach(function (i) {
     const col = parseInt(i) + 1;
     if (sh.getRange(1, col).getValue() !== HEADERS[i]) {

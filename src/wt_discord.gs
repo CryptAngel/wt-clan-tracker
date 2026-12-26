@@ -1,6 +1,6 @@
 // Discord: связи игроков, значки в Report, кик-лист и отчёты через вебхуки.
 // Настройки доступа и публикаций — docs/discord.md.
-const DISCORD_VERSION = '4.2.16';
+const DISCORD_VERSION = '4.2.17';
 
 // Секреты не в коде, а в свойствах скрипта: архивы проекта уходят в
 // переписку, и токен в .gs уехал бы с ними. Задаются в меню «💬 Discord»:
@@ -1231,7 +1231,8 @@ function discordKickLines_(ss, cache, now) {
   players.forEach(function (p, i) {
     const st = discordStatusFor_(badges, p.uid, p.nick);
     const id = (st === 'ok' || st === 'mismatch') ? discordIdByNick_(ss, p.nick) : '';
-    const who = (id ? '<@' + id + '> ' : '') + '`' + String(p.nick).replace(/`/g, 'ʹ') + '`';
+    const who = (id ? '<@' + id + '> ' : '') + '`' + String(p.nick).replace(/`/g, 'ʹ') + '`' +
+      (p.alt ? ' (alt: ' + discordMd_(p.alt) + ')' : '');
     const why = p.newcomer ? (p.sqbPlays ? '🆕 новичок: обычных боёв нет, полковые есть' : '🆕 новичок без боёв')
               : p.onZeros  ? 'два нуля подряд'
               : 'K.эфф ниже порога';

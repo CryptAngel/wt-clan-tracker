@@ -445,6 +445,7 @@ function buildPurgeList_(ss, currentCycle, snapshots, anchors, ratingFrom) {
 }
 
 function maintPreflight_(ss, data) {
+  migrateActivityLogSchema_(ss);
   if (!data.length) throw new Error('Snapshots: пустой лист');
   data.forEach(function (r, i) {
     const cycle = Number(r[SC.CYCLE]);
