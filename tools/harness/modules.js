@@ -232,5 +232,57 @@ console.log('\n== поля других модулей');
   check(calls.join() === 'скан,кик-лист,a', 'выключенный модуль не зовётся: ' + calls.join());
   if (!failed) console.log('   ✅ поля спрашиваются только у включённых');
 }
+console.log('\n== configSettings: строки модуля в блоке «Настройки»');
+{
+  const before = failed;
+  const world = mods => {
+    const p = load({ secrets: 'example' }), X = p.ctx, run = code => vm.runInContext(code, X);
+    ownOnly(X);
+    const add = (m, i) => { X['wtModule_t' + i] = () => Object.assign({ name: 't' + i, title: 'T', version: '1', order: 100 + i }, m); };
+    mods.forEach(add);
+    p.call('setup'); run('var ss = SpreadsheetApp.getActiveSpreadsheet(); WT_MODULE_ON_ = null;');
+    const sheet = () => {
+      const out = { set: {}, state: {}, keys: [] }; let block = '';
+      p.gas.state.ss._sheets['⚙️ Config'].getDataRange().getValues().forEach(r => {
+        const k = String(r[0]); out.keys.push(k);
+        if (k[0] === '▌') block = /НАСТРОЙКИ/.test(k) ? 'set' : /СОСТОЯНИЕ/.test(k) ? 'state' : '';
+        else if (block && k) out[block][k] = r;
+      });
+      return out;
+    };
+    return { p, X, run, add, sheet, set: (k, v) => X.setConfig_(X.ss, k, v), tidy: () => { run('WT_MODULE_ON_ = null; tidyConfig_(ss)'); return sheet(); },
+             said: re => p.gas.state.logs.filter(l => re.test(l)).length };
+  };
+  const ROWS = [['module_t0', 'Модуль T: FALSE — выключен.', true], ['t_limit', 'Порог.', 1500], ['t_mode', 'Режим.', 'сухо'], ['t_zero', 'Ноль.', 0], ['t_off', 'Нет.', false], ['t_empty', 'Пусто.', ''], ['t_later', 'Без умолчания.']];
+  const show = (s, k) => JSON.stringify(s.set[k] || null);
+
+  const none = world([]), base = JSON.stringify(none.tidy());
+  let w = world([{ configSettings: ROWS }]);
+  check(!w.sheet().keys.some(k => /^t_|module_t0/.test(k)), 'новый лист Config строк модуля сам не получает');
+  let s = w.tidy();
+  check(show(s, 'module_t0') === '["module_t0",true,"Модуль T: FALSE — выключен."]' && show(s, 't_limit') === '["t_limit",1500,"Порог."]' && s.set.t_mode[1] === 'сухо' &&
+        s.set.t_zero[1] === 0 && s.set.t_off[1] === false && s.set.t_empty[1] === '', 'строки с описанием и умолчанием, в том числе 0, false и пусто: ' + JSON.stringify(s.set.t_limit));
+  check(!s.keys.includes('t_later'), 'без умолчания строка сама не появляется');
+  const cut = Object.assign({}, s, { keys: s.keys.filter(k => !/^t_|module_t0/.test(k)), set: Object.fromEntries(Object.entries(s.set).filter(([k]) => !/^t_|module_t0/.test(k))) });
+  check(JSON.stringify(cut) === base, 'остальной лист тот же, что без модуля');
+
+  w.set('module_t0', false); w.set('t_limit', 1700); w.set('t_mode', ''); w.set('t_later', 5);
+  s = w.tidy();
+  check(w.run(`wtModuleOn_('t0')`) === false && s.set.module_t0[1] === false && !s.state.module_t0, 'выключенный модуль: выключатель остался в «Настройках»');
+  check(s.set.t_limit[1] === 1700 && s.set.t_mode[1] === '' && s.set.t_later[1] === 5 && s.set.t_later[2] === 'Без умолчания.', 'значения офицера, и пустое тоже, умолчанием не затёрты');
+  check(JSON.stringify(w.tidy()) === JSON.stringify(s) && s.keys.filter(k => k === 't_limit').length === 1, 'повтор ничего не меняет');
+
+  w = world([{ configSettings: [['goal_target', 'чужое', 1], ['sqb_windows', 'чужое', 'x'], ['last_prof_cycle', 'чужое', 9], ['cycle_days', 'чужое', 9], ['t_one', 'Первый.', 1], ['t_one', 'Дубль.', 2]] }, { configSettings: [['t_one', 'Второй модуль.', 3], ['t_two', 'Свой.', 4]] }]);
+  s = w.tidy();
+  check(s.set.goal_target[2] !== 'чужое' && !s.set.last_prof_cycle && s.state.last_prof_cycle && !s.keys.includes('sqb_windows') && !s.keys.includes('cycle_days'), 'ключи ядра, состояния и устаревшие модуль не перехватывает');
+  check(s.set.t_one[1] === 1 && s.set.t_one[2] === 'Первый.' && s.set.t_two[1] === 4 && w.said(/configSettings, строка \d+: ключ \w+ уже занят/) === 6, 'повтор ключа — первый остаётся, остальные в журнале');
+
+  w = world([{ configSettings: 'строка' }, { configSettings: () => { throw new Error('поломка'); } }, { configSettings: [null, 'x', [], ['act_t', 'Действие.', 1], ['▌ t', 'x', 1], ['T пробел', 'x', 1], ['t_nodesc'], ['t_null', 'x', null], ['t_obj', 'x', {}], ['t_nan', 'x', NaN], ['t_good', 'Годная.', 7]] },
+    { configSettings: () => [['t_fn', 'Из функции.', 8]] }]);
+  s = w.tidy();
+  check(s.set.t_good[1] === 7 && s.set.t_fn[1] === 8 && !s.keys.some(k => /act_t$|t_n|t_obj|T пробел|▌ t/.test(k)), 'неверные строки и сбой одного модуля остальным не мешают');
+  check(w.said(/t0\.configSettings: .*не массив/) === 1 && w.said(/t1\.configSettings: .*поломка/) === 1 && w.said(/t2\.configSettings, строка/) === 10, 'каждая причина в журнале');
+  if (failed === before) console.log('   ✅ строки модуля на месте, лист без него прежний');
+}
 console.log('\n' + (failed ? 'ПРОВАЛОВ: ' + failed : 'ВСЕ СЦЕНАРИИ ПРОШЛИ'));
 process.exit(failed ? 1 : 0);

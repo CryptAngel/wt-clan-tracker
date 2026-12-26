@@ -222,7 +222,7 @@ function setup() {
     cfgSh.appendRow(['goal_target',     CONFIG.GOAL_TARGET,                   'Цель полка за цикл, очков']);
     cfgSh.appendRow(['last_prof_cycle', '0',                                  'Цикл последнего обновления профилей']);
     cfgSh.appendRow(['kick_keff_threshold', CONFIG.KICK_KEFF_THRESHOLD,        'Порог K.эфф для кик-листа; пусто = дефолт из wt_config.gs']);
-    configSettings_().filter(s => /^kick_sqb_/.test(s[0])).forEach(s => cfgSh.appendRow([s[0], s[2], s[1]]));
+    configCoreSettings_().filter(s => /^kick_sqb_/.test(s[0])).forEach(s => cfgSh.appendRow([s[0], s[2], s[1]]));
     cfgSh.getRange(1,1,1,3).setFontWeight('bold');
     cfgSh.setColumnWidth(1,160); cfgSh.setColumnWidth(2,300); cfgSh.setColumnWidth(3,280);
   }
@@ -421,6 +421,12 @@ function initDetailLayout_(sheet) {
 //   installTriggers()      — ставит свои триггеры (из setupTriggers_)
 //   onEdit(e)              — true, если событие обработано
 //   configActions(withLock) — галочки блока «Действия» в Config
+//   configSettings         — строки блока «Настройки» в Config: [[ключ, описание,
+//                            умолчание], ...] или функция, которая их вернёт. Берутся
+//                            и у выключенного модуля: иначе его выключатель уехал бы в
+//                            «Состояние». Умолчание — строка, число или true / false;
+//                            пишется, только если строки в листе ещё нет. Без него
+//                            строка сама не появляется
 //   systemSheets           — служебные листы: прячутся (hideIfSystem_, tidySheets)
 //   propPrefixes           — префиксы его Script Properties, для справки
 //   seasonSchedule         — чтение и запись расписания БР полковых
@@ -4429,8 +4435,39 @@ function configActions_() {
   return list;
 }
 
-// Настройки, которые правят люди. Описание — в листе рядом со значением.
+// Настройки ядра и модулей для блока «Настройки».
 function configSettings_() {
+  const list = configCoreSettings_(), seen = Object.create(null);
+  list.forEach(function (s) { seen[s[0]] = true; });
+  // Состояние и устаревшие строки пишет и удаляет код: настройкой их не сделать.
+  Object.keys(CONFIG_STATE_NOTES).concat(CONFIG_DEAD_KEYS).forEach(function (k) { seen[k] = true; });
+  wtModulesPresent_().forEach(function (m) {
+    try {
+      if (!m.configSettings) return;
+      const rows = typeof m.configSettings === 'function' ? m.configSettings() : m.configSettings;
+      if (!Array.isArray(rows)) throw new Error('не массив');
+      rows.forEach(function (s, i) {
+        const why = configSettingBad_(s) || (seen[s[0]] ? 'ключ ' + s[0] + ' уже занят' : '');
+        if (why) { log_(m.name + '.configSettings, строка ' + (i + 1) + ': ' + why); return; }
+        seen[s[0]] = true;
+        list.push([s[0], s[1], s[2]]);
+      });
+    } catch (e) { log_(m.name + '.configSettings: ' + e); }
+  });
+  return list;
+}
+
+// Чем плоха строка настроек модуля; пусто — годится.
+function configSettingBad_(s) {
+  if (!Array.isArray(s)) return 'не массив';
+  if (typeof s[0] !== 'string' || !/^[a-z][a-z0-9_]*$/.test(s[0]) || s[0].indexOf('act_') === 0) return 'ключ не годится';
+  if (typeof s[1] !== 'string') return 'нет описания';
+  const t = typeof s[2];
+  return t === 'undefined' || t === 'string' || t === 'boolean' || Number.isFinite(s[2]) ? '' : 'умолчание не строка, не число и не true / false';
+}
+
+// Настройки ядра, которые правят люди. Описание — в листе рядом со значением.
+function configCoreSettings_() {
   return [
     ['clan_url',               'Адрес страницы полка на warthunder.com. Другой полк — другой адрес; ' +
                                'название полка трекер берёт со страницы сам.', CONFIG.CLAN_URL],
