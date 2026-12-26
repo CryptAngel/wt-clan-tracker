@@ -664,7 +664,7 @@ function debugMissingFromActivityLog() {
   // 5. Cycle-shift gate status
   Logger.log('\n=== 5. Cycle-shift gate ===');
   const currentCycle = getCycleNumber(new Date());
-  const lastProfCycle = parseInt(getConfig_(ss, 'last_prof_cycle') || '0');
+  const lastProfCycle = lastProfCycle_(ss, currentCycle).cycle;
   Logger.log('  currentCycle=' + currentCycle + ', last_prof_cycle=' + lastProfCycle +
              ' → ' + (currentCycle > lastProfCycle ? 'должен запуститься при следующем триггере' : 'уже сканировали этот цикл'));
   Logger.log('\n✅ Диагностика завершена.');

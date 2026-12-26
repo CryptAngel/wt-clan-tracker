@@ -2919,7 +2919,7 @@ function updatePlayerDetail_(nick) {
   // position (fromEnd) then puts c0-c1's delta on the WRONG row. Hence the
   // anchor on last_prof_cycle (which cycle's shift was actually processed),
   // right regardless of where in that ~30h window we currently are.
-  const lastProfCycle = parseInt(getConfig_(ss, 'last_prof_cycle') || '0');
+  const lastProfCycle = lastProfCycle_(ss, getCycleNumber(new Date())).cycle;
 
   // Очки берём из POINTS_HISTORY — того же источника, что и Report, чтобы
   // две таблицы не расходились. Раньше здесь считалась голая дельта
@@ -3487,7 +3487,33 @@ function configReadReset_() {
 function configRead_(ss) {
   const rows = wtPerfSpan_('configRead', () => ss.getSheetByName(SHEETS.CONFIG).getDataRange().getValues());
   wtPerfCount_('configSheetReads');
+  return configHeal_(ss, rows);
+}
+
+let CONFIG_HEALING_ = false;
+
+// Число в ячейке с форматом даты Sheets отдаёт датой: 67 — это 07.03.1900. Для ключей,
+// где ждут число, возвращается само число; r.healed — формат ячейки ещё чужой.
+function configHeal_(ss, rows, settings) {
+  // Описание модуля может само читать Config — второй раз внутрь не заходим.
+  if (CONFIG_HEALING_) return rows;
+  CONFIG_HEALING_ = true;
+  try { rows.forEach(function (r) {
+    if (!(r[1] instanceof Date) || !configIsNumber_(String(r[0]).trim(), settings)) return;
+    const n = sheetSerial_(r[1], ss.getSpreadsheetTimeZone());
+    if (n > CONFIG_DATE_SERIAL && !configMayBeBig_(String(r[0]).trim(), settings)) return;
+    r[1] = n;
+    r.healed = true;
+  }); } finally { CONFIG_HEALING_ = false; }
   return rows;
+}
+
+// Порядковый номер даты в Sheets: дни от 30.12.1899 по часам таблицы. Пояса 1900 года —
+// с секундами, и обратный пересчёт может разойтись на них, поэтому почти целое — целое.
+function sheetSerial_(date, tz) {
+  const p = Utilities.formatDate(date, tz, 'yyyy-MM-dd-HH-mm-ss').split('-').map(Number);
+  const n = (Date.UTC(p[0], p[1] - 1, p[2], p[3], p[4], p[5]) - Date.UTC(1899, 11, 30)) / 86400000;
+  return Math.abs(n - Math.round(n)) < 0.001 ? Math.round(n) : Number(n.toFixed(5));
 }
 
 function getConfig_(ss, key) {
@@ -3529,7 +3555,11 @@ function setConfig_(ss, key, value) {
   const d  = configRead_(ss);
   const ri = d.findIndex(r => r[0]===key);
   configReadReset_();
-  if (ri>=0) sh.getRange(ri+1, 2).setValue(value);
+  if (ri>=0) {
+    const cell = sh.getRange(ri+1, 2);
+    if (d[ri].healed) cell.setNumberFormat(CONFIG_PLAIN_FORMAT);
+    cell.setValue(value);
+  }
   else        sh.appendRow([key, value, '']);
   // Следующее чтение получает значение Sheets: null очищает ячейку,
   // формула вычисляется, а строка может быть приведена к другому типу.
@@ -4524,6 +4554,45 @@ const CONFIG_STATE_NOTES = {
   clan_title:               'название полка со страницы полка — идёт в заголовок Report',
 };
 
+// Обычное число: целое без точки, дробное как есть.
+const CONFIG_PLAIN_FORMAT = '0.###############';
+
+// Ключи, где ждут число, а умолчания-числа, по которому это видно, нет.
+const CONFIG_NUMBER_KEYS = ['last_prof_cycle', 'proxy_active_key', 'kick_keff_threshold', 'kick_sqb_target',
+                            'sqb_probe_budget', 'sqb_clan_rating', 'discord_scan_every_h',
+                            'discord_members_count', 'discord_kick_posted_cycle'];
+
+// settings — готовый configSettings_(), если он уже есть.
+function configIsNumber_(key, settings) {
+  if (CONFIG_NUMBER_KEYS.indexOf(key) >= 0) return true;
+  if (key in CONFIG_STATE_NOTES) return false;
+  return (settings || configSettings_()).some(function (s) { return s[0] === key && typeof s[2] === 'number'; });
+}
+
+// «1.5» в русской локали Sheets понимает как 1 мая, а это номер около 46 000. Там, где
+// таких больших чисел не бывает, дата остаётся датой, и работает умолчание из кода.
+const CONFIG_DATE_SERIAL = 40000;
+const CONFIG_BIG_KEYS = ['goal_target', 'kick_sqb_target', 'sqb_clan_rating'];
+
+function configMayBeBig_(key, settings) {
+  return CONFIG_BIG_KEYS.indexOf(key) >= 0 ||
+    (settings || configSettings_()).some(function (s) { return s[0] === key && s[2] >= 10000; });
+}
+
+// Формат ячейки значения при упорядочивании; was — прежний формат этого значения.
+// clearFormat() числовой формат не сбрасывает, и без явного строка получила бы формат
+// той, что стояла на её месте раньше.
+function configFormat_(v, was, isNumber, isText) {
+  if (v instanceof Date) return was || 'yyyy-mm-dd';
+  if (typeof v === 'number') return was && was !== '@' ? was : CONFIG_PLAIN_FORMAT;
+  // Текст: иначе Sheets прочитал бы строку заново, и ID стал бы числом, «1-2» — датой.
+  // В числовой настройке остаётся обычный формат: туда впишут число.
+  if (typeof v === 'string' && v && !/^[=+\-@]/.test(v) && (!isNumber || was === '@')) return '@';
+  // Пустая текстовая настройка: впишут «1-2» — и это не должно стать датой.
+  if (v === '' && isText) return '@';
+  return CONFIG_PLAIN_FORMAT;
+}
+
 /** Упорядочивает лист Config: действия, настройки, состояние. */
 function tidyConfig() {
   const lock = LockService.getScriptLock();
@@ -4537,15 +4606,17 @@ function tidyConfig_(ss) {
   const sh = ss.getSheetByName(SHEETS.CONFIG);
   if (!sh) return;
   const lr = sh.getLastRow();
-  const rows = lr > 1 ? sh.getRange(2, 1, lr - 1, 3).getValues() : [];
+  const settings = configSettings_();
+  const rows = lr > 1 ? configHeal_(ss, sh.getRange(2, 1, lr - 1, 3).getValues(), settings) : [];
+  const formats = lr > 1 ? sh.getRange(2, 2, lr - 1, 1).getNumberFormats() : [];
 
-  // Всё, что лежит сейчас: значения и описания по ключу.
+  // Всё, что лежит сейчас: значения, описания и форматы по ключу.
   const have = {}, actNotes = {};
-  rows.forEach(function (r) {
+  rows.forEach(function (r, i) {
     const k = String(r[0] || '').trim();
     if (!k || k.charAt(0) === CFG_HEAD) return;
     if (k.indexOf('act_') === 0) { actNotes[k] = String(r[2] || ''); return; }
-    have[k] = { v: r[1], d: String(r[2] || '') };
+    have[k] = { v: r[1], d: String(r[2] || ''), f: r.healed ? '' : formats[i][0] };
   });
 
   const out = [], style = [];
@@ -4560,9 +4631,10 @@ function tidyConfig_(ss) {
 
   add(['', '', ''], '');
   add([CFG_HEAD + ' НАСТРОЙКИ — пусто = значение по умолчанию из кода', '', ''], 'head');
-  const settingKeys = {};
-  configSettings_().forEach(function (s) {
+  const settingKeys = {}, textKeys = {};
+  settings.forEach(function (s) {
     settingKeys[s[0]] = true;
+    textKeys[s[0]] = typeof s[2] !== 'boolean' && !configIsNumber_(s[0], settings);
     const h = have[s[0]];
     // Без умолчания здесь — строку дописывает свой модуль, со своим значением.
     if (!h && s[2] === undefined) return;
@@ -4583,6 +4655,11 @@ function tidyConfig_(ss) {
   if (lr > 1) {
     sh.getRange(2, 1, lr - 1, 3).clearContent().clearFormat().clearDataValidations();
   }
+  // Форматы — до значений и до конца листа: новые строки дописываются ниже.
+  sh.getRange(2, 2, Math.max(sh.getMaxRows() - 1, out.length), 1).setNumberFormat(CONFIG_PLAIN_FORMAT);
+  sh.getRange(2, 2, out.length, 1).setNumberFormats(out.map(function (r) {
+    return [configFormat_(r[1], have[r[0]] && have[r[0]].f, configIsNumber_(r[0], settings), textKeys[r[0]])];
+  }));
   sh.getRange(2, 1, out.length, 3).setValues(out.map(function (r) {
     return r.map(function (v) { return (typeof v === 'string' && /^[=+\-@]/.test(v)) ? "'" + v : v; });
   }));

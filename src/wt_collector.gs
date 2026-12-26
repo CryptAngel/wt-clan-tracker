@@ -341,12 +341,30 @@ function runProfileFetch() {
   return wtPerfRun_('runProfileFetch', runProfileFetch_);
 }
 
+// Цикл, за который профили уже прочитаны: { cycle, lost }. lost — в Config не номер
+// цикла (пусто — тоже: setup пишет 0); тогда номер берётся по времени последнего
+// удачного прохода, а нет и его — cycle = null.
+function lastProfCycle_(ss, currentCycle) {
+  const v = getConfig_(ss, 'last_prof_cycle'), raw = v === null ? '' : String(v).trim(), n = Number(raw);
+  if (raw && Number.isInteger(n) && n >= 0 && n <= currentCycle) return { cycle: n, lost: false };
+  const done = parseTs_(getConfig_(ss, 'profile_last_success_utc'));
+  return { cycle: done ? getCycleNumber(done) : null, lost: true };
+}
+
 function runProfileFetch_() {
   try {
     const ss           = SpreadsheetApp.getActiveSpreadsheet();
     const now          = new Date();
     const currentCycle = getCycleNumber(now);
-    const lastCycle    = parseInt(getConfig_(ss, 'last_prof_cycle') || '0');
+    const last         = lastProfCycle_(ss, currentCycle);
+    // Номер неизвестен совсем: текущий цикл считается прочитанным. Потерять один цикл
+    // дешевле, чем второй раз сдвинуть C0/C1/C2 и потратить кредиты; следующий пойдёт сам.
+    const lastCycle    = last.cycle === null ? currentCycle : last.cycle;
+    if (last.lost) {
+      log_('runProfileFetch: last_prof_cycle в Config не читается, беру цикл ' + lastCycle +
+           (last.cycle === null ? ' (текущий)' : ' по времени последнего прохода') + ' и записываю его');
+      setConfig_(ss, 'last_prof_cycle', lastCycle);
+    }
     const isCycleShift = currentCycle > lastCycle;
 
     // ── CRITICAL: only scan once per cycle, not every day ──────────
