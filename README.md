@@ -72,6 +72,9 @@ for it at run time. Turning a module off:
    (empty or missing row means on).
 2. Menu → **🧰 Обслуживание → 🔁 Пересоздать триггеры**.
 
+When you turn the module back on, recreate the triggers again: the ones of a
+disabled module are not installed.
+
 A disabled module has no menu, triggers or Config actions; its old triggers
 exit immediately. The Report keeps its layout: the Discord column is hidden,
 the squadron column shows the player's personal squadron rating from the latest snapshot. Squadron battles without the Discord module are

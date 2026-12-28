@@ -135,6 +135,19 @@ for (const sc of SCENARIOS) {
     const sh = rep;
     p.call('onEditInstallable', { source: p.gas.state.ss.api, range: sh.getRange(2, 15), value: 'TRUE' });
   });
+  // Галочка Config: окно с «OK» в конце держало бы выполнение, поэтому итог — toast.
+  const tick = key => {
+    const ui = p.gas.state.uiCalls, from = ui.length;
+    step(key, () => run(`(function () {
+      const real = SpreadsheetApp.getUi;
+      SpreadsheetApp.getUi = function () { const u = real(); return Object.assign({}, u, { alert: function () { u.alert.apply(u, arguments); return u.Button.YES; } }); };
+      try { configActions_().filter(function (x) { return x.key === '${key}'; })[0].run(); } finally { SpreadsheetApp.getUi = real; }
+    })()`));
+    return ui.slice(from).map(c => c[0]);
+  };
+  const recalc = tick('act_recalc');
+  check(recalc.filter(k => k === 'alert').length === 1 && recalc[recalc.length - 1] === 'toast', 'пересчёт галочкой: окно после вопроса ' + recalc);
+  if (onSq) { const scan = tick('act_sqb_scan').concat(tick('act_close_evening')); check(!scan.includes('alert') && scan.includes('toast'), 'полковые галочкой: окна ' + scan); }
   step('showVersion', () => p.call('showVersion'));
   const ver = p.gas.state.uiCalls.filter(c => c[0] === 'alert').pop();
   const version = vm.runInContext('VERSION', p.ctx);

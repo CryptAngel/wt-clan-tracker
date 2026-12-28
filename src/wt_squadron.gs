@@ -1,6 +1,6 @@
 // Полковые бои: сбор, рейтинги, витрина и отчёты.
 // Устройство — docs/knowledge.md §13; модуль работает без разбора реплеев.
-const SQUADRON_VERSION = '4.13.7';
+const SQUADRON_VERSION = '4.13.8';
 
 // Ники для diagRatingModel(), п. 4 «динамика»: чей личный рейтинг проследить
 // по снимкам. Впиши игроков своего полка; пусто — берутся три сильнейших по
@@ -2459,7 +2459,8 @@ function sqbCloseEveningNow() {
   const key = (ph && ph.phase !== 'pre') ? ph.day.key : sqbLastDayKey_(ss);
   const done = function (msg) {
     log_('squadron: закрыть вечер — ' + msg);
-    try { SpreadsheetApp.getUi().alert('⚔️ ' + msg); } catch (e) { /* из редактора и с триггера окна нет */ }
+    // toast, а не alert: после галочки окно ждёт ответа и тратит минуты триггеров.
+    try { ss.toast(msg, '⚔️ Полковые', 15); } catch (e) { /* из редактора и с триггера показать негде */ }
   };
   if (!key) { done('боёв в сезоне нет'); return; }
 
@@ -2532,7 +2533,7 @@ function sqbScanNow() {
   const msg = r.skipped ? 'Скан не выполнен — подробности в журнале.'
     : 'Опрошено ' + (r.players || 0) + (r.of ? '/' + r.of : '') + ', новых боёв ' + (r.written || 0) +
       (r.stopped ? '\nПрервано: ' + r.stopped : '');
-  try { SpreadsheetApp.getUi().alert('⚔️ ' + msg); } catch (e) { log_('sqbScanNow: ' + msg); }
+  try { ss.toast(msg, '⚔️ Полковые', 15); } catch (e) { log_('sqbScanNow: ' + msg); }
 }
 
 /** Пересобирает 🏆 Squadron Seasons из накопленного. */

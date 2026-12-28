@@ -3937,15 +3937,14 @@ function runPointsRecalculation(silent) {
   }
   if (!res) return;
 
-  if (!quiet) ui.alert(
-    '✅ Пересчёт завершён',
-    `Обновлено игроков: ${res.updatedCount}\n` +
-    (res.failed.length ? `⚠️ Не посчитаны, оставлены прежние значения: ${res.failed.join(', ')}\n` : '') +
-    `Требуют проверки: ${res.openCount} (всего строк в листе: ${res.total})\n\n` +
+  // toast, а не alert: после галочки в Config окно ждёт ответа и тратит минуты триггеров.
+  if (!quiet) SpreadsheetApp.getActiveSpreadsheet().toast(
+    `Обновлено игроков: ${res.updatedCount}. ` +
+    (res.failed.length ? `⚠️ Не посчитаны, оставлены прежние значения: ${res.failed.join(', ')}. ` : '') +
     (res.openCount
-      ? `Открой лист "${SHEETS.POINTS_REVIEW}" и заполни колонку "manual_input" для отмеченных строк,\nзатем нажми "🔧 Применить ручные коррекции".`
-      : 'Все значения посчитаны автоматически — ручная коррекция не требуется.'),
-    ui.ButtonSet.OK
+      ? `Требуют проверки: ${res.openCount}. Заполни "manual_input" на листе "${SHEETS.POINTS_REVIEW}" и нажми "🔧 Применить ручные коррекции".`
+      : 'Ручная коррекция не требуется.'),
+    '✅ Пересчёт завершён', res.openCount || res.failed.length ? 30 : 10
   );
   log_('runPointsRecalculation: updated=' + res.updatedCount +
        ', review_items=' + res.total + ' (открытых ' + res.openCount + ')' +
