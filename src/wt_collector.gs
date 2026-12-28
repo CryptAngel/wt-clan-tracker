@@ -1774,7 +1774,7 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
       const specStr = spec ? (spec.icon + ' ' + spec.label) : (SPEC_UNAVAILABLE + ' нет данных');
       wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.SPEC + 1).setValue(specStr));
       wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.LAST_REPLAY_ID + 1).setNumberFormat('@').setValue(newestId));
-      const prevBattles = wtPerfSpan_('activityRead', () => alogSh.getRange(idx + 2, AL.REPLAY_BATTLES + 1).getValue());
+      const prevBattles = alogData[idx][AL.REPLAY_BATTLES];
       // В окно кладём ВСЁ прочитанное, а не только свежий отрезок: окно —
       // это «что видно за последние циклы», и по нему же Player Detail и
       // Report сверяются с накопителем. Отрезок здесь сделал бы окно
@@ -1798,7 +1798,7 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
       // стало ЗАТИРАТЬ накопленное: пока цикл текущий, потери не видно, а на
       // смене цикла закрытый схлопывался до огрызка последнего прохода —
       // 30 боёв превращались в 10. Максимум не теряет и не задваивает.
-      const prevSeen   = wtPerfSpan_('activityRead', () => alogSh.getRange(idx + 2, AL.REPLAY_SEEN_CYCLES + 1).getValue());
+      const prevSeen   = alogData[idx][AL.REPLAY_SEEN_CYCLES];
       const prevWinMap = decodeReplayBattlesSafe_(prevBattles);
       const accMap     = decodeReplayBattlesSafe_(prevSeen);
       Object.keys(prevWinMap).forEach(function (c) {
@@ -1816,7 +1816,7 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
       // за собой весь проход. Пропуск виден в логе, данные не теряются —
       // следующий проход допишет.
       if (alogSh.getMaxColumns() >= AL_COLS) {
-        const prevModes = wtPerfSpan_('activityRead', () => alogSh.getRange(idx + 2, AL.BATTLES_MODES + 1).getValue());
+        const prevModes = alogData[idx][AL.BATTLES_MODES];
         wtPerfSpan_('activityWrite', () => alogSh.getRange(idx + 2, AL.BATTLES_MODES + 1)
           .setNumberFormat('@').setValue(mergeBattleModes_(prevModes, modesByCycle, fullyCovered)));
       } else if (!modesWarned) {
@@ -1824,6 +1824,8 @@ function runDailyReplayAnalysis_(ss, nicks, deadlineMs) {
         log_('runDailyReplayAnalysis_: лист уже, чем AL_COLS — разрез по режимам ' +
              'не пишется. Запусти migrateActivityLogToV4().');
       }
+      // Метка RSEEN_ уже сохранена: обрыв запуска не должен оставить её без боёв в листе.
+      wtPerfSpan_('activityWrite', () => SpreadsheetApp.flush());
       wtPerfCount_('playersWritten');
     }
 
