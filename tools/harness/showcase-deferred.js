@@ -186,4 +186,36 @@ assert.equal(run('sqrState_().eveningMsg[day]'), 'same-report-id');
 assert.equal(run('sqrState_().eveningFile[day]'), 'same-file-id');
 assert.equal(run('sqrState_().seasonPending'), false);
 
+// Простой в окне: без новых боёв периодическая сборка нужна раз в сутки.
+const due = (state, changed) => run(`sqrsPeriodicDue_(${JSON.stringify(state)}, new Date(100 * 3600000), ${JSON.stringify(changed)})`);
+const hour = 3600000, quiet = { mode: 'idle', seasonAt: 99 * hour, lastBattleEnd: 80 * hour };
+assert.equal(due(quiet, ''), false, 'простой без боёв витрину не собирает');
+assert.equal(due(quiet, 'соперник опознан'), true, 'новые данные собирают сразу');
+assert.equal(due({ ...quiet, mode: 'active' }, ''), true, 'во время боёв — как раньше');
+assert.equal(due({ ...quiet, lastBattleEnd: 99.5 * hour }, ''), true, 'бой новее витрины');
+assert.equal(due({ ...quiet, seasonAt: 77 * hour, lastBattleEnd: 70 * hour }, ''), false, '23 часа — рано');
+assert.equal(due({ ...quiet, seasonAt: 76 * hour, lastBattleEnd: 70 * hour }, ''), true, 'сутки прошли');
+assert.equal(due({ mode: 'idle' }, ''), true, 'витрины ещё не было');
+
+// То же через тик в окне: место вызова, отложенный признак, удачная сборка.
+run(`
+  var asked = 0, realShow = sqrsTickShowcase_, places = '';
+  sqrsTickShowcase_ = (a, st, now, ctx, changed, periodic) => { if (periodic) asked++; return ''; };
+  sqrPhase_ = () => ({phase: 'pre', window: 'evening', endMs: clock + 3600000});
+  sqrPoll_ = () => ({nicks: [], items: []});
+  sqrReadRatings_ = () => ({ok: true}); sqrPageDiff_ = () => null; sqrWindowSnapshot_ = () => ''; sqroIdentify_ = () => '';
+  sqrsPlacesTick_ = () => places;
+  var calm = () => {
+    var st = sqrState_(); st.mode = 'idle'; st.live = {}; st.pend = {}; st.seasonPending = false; st.lastCheck = 0;
+    st.eveningPosted = st.lastDay; st.seasonAt = clock - 3600000; st.lastBattleEnd = clock - 9 * 3600000; sqrSaveState_(st);
+  };
+  var windowTick = () => { asked = 0; clock += 31 * minute; sqrTick_(ss, new Date(), false); return asked; };
+  calm();
+`);
+assert.equal(run('windowTick()'), 0, 'тик окна без новостей сборку не просит');
+assert.equal(run("places = 'места записаны'; windowTick()"), 1, 'перед окном шапка обновляется');
+assert.equal(run("places = ''; windowTick()"), 1, 'отложенная сборка не теряет признак');
+run('sqrsRebuild_ = () => \'собрана\'; var done = sqrState_(); sqrsMaybeRebuild_(ss, done, new Date(), true); sqrSaveState_(done)');
+assert.equal(run('windowTick()'), 0, 'удачная сборка признак снимает');
+
 console.log('Витрина SqR: 2 → 6 боёв, отложенная пересборка, бюджет и восстановление после обрыва — OK');
